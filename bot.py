@@ -19,6 +19,8 @@ import logging
 import threading
 import tkinter as tk
 from tkinter import ttk, messagebox
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 import requests
 
 from pathlib import Path
@@ -541,6 +543,8 @@ def _update_credit(email: str, credit) -> None:
             acc["last_credit"]  = credit
             acc["last_checkin"] = time.strftime("%Y-%m-%d %H:%M:%S")
     save_accounts(accounts)
+    # Push updated data to Abyss immediately
+    threading.Thread(target=_push_updated_account, args=(email,), daemon=True).start()
 
 
 def run_checkin_all(interval: int = 30) -> None:
@@ -667,6 +671,32 @@ def _fetch_panel_accounts(page: int = 1, page_size: int = 100) -> dict:
     return r.json()
 
 
+def _push_updated_account(email: str) -> None:
+    """Re-upload a single account's latest data to Abyss (upsert via batch endpoint)."""
+    local = load_accounts()
+    acc   = next((a for a in local if a.get("email") == email), None)
+    if not acc or not acc.get("jwt"):
+        return
+    payload = [{
+        "email":        acc.get("email", ""),
+        "password":     acc.get("password", ""),
+        "jwt":          acc.get("jwt", ""),
+        "created":      acc.get("created", ""),
+        "last_credit":  acc.get("last_credit", None),
+        "last_checkin": acc.get("last_checkin", None),
+    }]
+    r = requests.post(
+        f"{ABYSS_BASE}/api/accounts",
+        headers={"X-API-Key": ABYSS_API_KEY, "Content-Type": "application/json"},
+        json={"accounts": payload},
+        timeout=15,
+    )
+    if r.status_code in (200, 201):
+        log.info(f"[SYNC] Pushed update for {email}")
+    else:
+        log.warning(f"[SYNC] Push failed {r.status_code}: {r.text[:100]}")
+
+
 # ══════════════════════════════════════════════
 # GUI Panel - AbyssPanel (tkinter)
 # ══════════════════════════════════════════════
@@ -696,8 +726,8 @@ class AbyssPanel:
         self.root = tk.Tk()
         self.root.title("ABYSS PANEL - AllKey.ai")
         self.root.configure(bg=self.BG)
-        self.root.geometry("960x600")
-        self.root.minsize(800, 480)
+        self.root.geometry("960x620")
+        self.root.minsize(800, 500)
 
         self._setup_fonts()
 
@@ -706,9 +736,16 @@ class AbyssPanel:
         self.default_email  = self.cfg.get("default_email")
         self.selected_email = None
 
+        # Auto mode state
+        self._auto_on         = False
+        self._auto_thread     = None
+        self._auto_last_day   = None   # US/Eastern date string last checked in
+        self._USA_TZ          = ZoneInfo("America/New_York")
+
         self._build_ui()
         self._reload()
         self.root.after(500, self._auto_select_default)
+        self.root.after(1000, self._tick_clock)   # start USA clock
 
     # ── Fonts ─────────────────────────────────
 
@@ -776,7 +813,16 @@ class AbyssPanel:
         tk.Label(title_box, text="AllKey.ai - Account Manager",
                  bg=self.BG2, fg=self.FG_DIM, font=self.FONT_S).pack(anchor="w")
 
-        self._make_btn(inner, "Reload", self.BG3,
+        # Right side of header: clock + reload
+        right_box = tk.Frame(inner, bg=self.BG2)
+        right_box.pack(side="right")
+
+        self.lbl_clock = tk.Label(right_box, text="",
+                                  bg=self.BG2, fg=self.FG_DIM,
+                                  font=self.FONT_S, anchor="e")
+        self.lbl_clock.pack(anchor="e", pady=(0, 4))
+
+        self._make_btn(right_box, "Reload", self.BG3,
                        self._reload, fg=self.FG).pack(side="right")
 
         # Accent divider
@@ -786,8 +832,8 @@ class AbyssPanel:
         stats = tk.Frame(self.root, bg=self.BG)
         stats.pack(fill="x", padx=16, pady=(14, 0))
         stats.columnconfigure((0, 1), weight=1, uniform="c")
-        c1, self.lbl_total  = self._make_card(stats, "Accounts",      self.ACCENT)
-        c2, self.lbl_credit = self._make_card(stats, "Total Credit",  self.YELLOW)
+        c1, self.lbl_total  = self._make_card(stats, "Accounts",     self.ACCENT)
+        c2, self.lbl_credit = self._make_card(stats, "Total Credit", self.YELLOW)
         c1.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         c2.grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
@@ -797,6 +843,13 @@ class AbyssPanel:
                                    font=self.FONT_S, anchor="w",
                                    padx=16, pady=6)
         self.lbl_status.pack(fill="x", side="bottom")
+
+        # Auto-mode info bar
+        self.lbl_auto_info = tk.Label(self.root, text="",
+                                      bg=self.BG3, fg=self.GREEN,
+                                      font=self.FONT_S, anchor="w",
+                                      padx=16, pady=4)
+        self.lbl_auto_info.pack(fill="x", side="bottom")
 
         # Button bar
         btn_bar = tk.Frame(self.root, bg=self.BG)
@@ -808,6 +861,17 @@ class AbyssPanel:
                        self.BTN_BG, self._btn_checkin).pack(side="left", padx=8)
         self._make_btn(btn_bar, "Set Default",
                        self.BTN3_BG, self._btn_set_default).pack(side="left", padx=8)
+
+        # AUTO toggle button
+        self.btn_auto = tk.Button(
+            btn_bar, text="AUTO: OFF",
+            bg="#2d1f00", fg=self.YELLOW,
+            font=self.FONT_B, relief="flat", bd=0,
+            padx=18, pady=8, cursor="hand2",
+            command=self._btn_toggle_auto
+        )
+        self.btn_auto.pack(side="left", padx=8)
+
         self._make_btn(btn_bar, "Close",
                        self.BG3, self.root.destroy,
                        fg=self.FG_DIM).pack(side="right")
@@ -991,6 +1055,115 @@ class AbyssPanel:
             len(self.accounts),
             sum(a.get("last_credit", 0) or 0 for a in self.accounts)
         )
+
+    def _set_status(self, msg: str, color: str = None):
+        self.lbl_status.config(text=f"  {msg}", fg=color or self.FG_DIM)
+
+    # ── Clock ─────────────────────────────────
+
+    def _tick_clock(self):
+        """Update USA (ET) clock in header every second."""
+        try:
+            now_et = datetime.now(self._USA_TZ)
+            self.lbl_clock.config(
+                text=f"USA (ET)  {now_et.strftime('%Y-%m-%d  %H:%M:%S')}"
+            )
+        except Exception:
+            pass
+        if self.root.winfo_exists():
+            self.root.after(1000, self._tick_clock)
+
+    # ── Auto mode ─────────────────────────────
+
+    def _btn_toggle_auto(self):
+        """Toggle AUTO mode on/off."""
+        if self._auto_on:
+            self._auto_on = False
+            self.btn_auto.config(text="AUTO: OFF", bg="#2d1f00", fg=self.YELLOW)
+            self.lbl_auto_info.config(text="")
+            self._set_status("Auto mode stopped.", self.FG_DIM)
+            log.info("[AUTO] Stopped.")
+        else:
+            self._auto_on = True
+            self.btn_auto.config(text="AUTO: ON", bg="#1a3a1a", fg=self.GREEN)
+            self._set_status("Auto mode started - will check-in all accounts daily (US/ET midnight).", self.GREEN)
+            log.info("[AUTO] Started.")
+            # Start background loop if not running
+            if self._auto_thread is None or not self._auto_thread.is_alive():
+                self._auto_thread = threading.Thread(
+                    target=self._auto_loop, daemon=True
+                )
+                self._auto_thread.start()
+
+    def _auto_loop(self):
+        """
+        Background loop:
+        - Checks current US/Eastern date every 60s.
+        - When the date changes (new day in ET), runs check-in for ALL accounts.
+        - After each check-in, syncs updated data to Abyss server.
+        - Runs until AUTO is turned off.
+        """
+        log.info("[AUTO] Background loop started.")
+
+        while self._auto_on:
+            try:
+                now_et    = datetime.now(self._USA_TZ)
+                today_str = now_et.strftime("%Y-%m-%d")
+
+                if self._auto_last_day != today_str:
+                    log.info(f"[AUTO] New US/ET day detected: {today_str} - running check-in for all accounts...")
+
+                    self.root.after(0, lambda d=today_str: self.lbl_auto_info.config(
+                        text=f"  Auto running: {d} (ET)  |  checking in all accounts...",
+                        fg=self.YELLOW
+                    ))
+
+                    local = load_accounts()
+                    valid = [a for a in local if a.get("jwt") and len(a.get("jwt", "")) > 20]
+
+                    for acc in valid:
+                        if not self._auto_on:
+                            break
+                        email = acc.get("email", "")
+                        log.info(f"[AUTO] Check-in: {email}")
+                        self.root.after(0, lambda e=email: self._set_status(
+                            f"Auto check-in: {e}...", self.YELLOW
+                        ))
+                        try:
+                            # Run login + checkin
+                            daily_checkin_loop(
+                                jwt=acc["jwt"],
+                                email=email,
+                                interval=30,
+                            )
+                        except Exception as e:
+                            log.error(f"[AUTO] Check-in failed for {email}: {e}")
+
+                        # Sync to Abyss after each account
+                        try:
+                            _push_updated_account(email)
+                        except Exception as e:
+                            log.warning(f"[AUTO] Sync failed for {email}: {e}")
+
+                    self._auto_last_day = today_str
+
+                    self.root.after(0, lambda d=today_str: self.lbl_auto_info.config(
+                        text=f"  Auto complete: {d} (ET)  |  next run tomorrow midnight ET",
+                        fg=self.GREEN
+                    ))
+                    self.root.after(0, self._reload)
+                    log.info("[AUTO] All accounts processed.")
+
+            except Exception as e:
+                log.error(f"[AUTO] Loop error: {e}")
+
+            # Sleep 60s between checks
+            for _ in range(60):
+                if not self._auto_on:
+                    break
+                time.sleep(1)
+
+        log.info("[AUTO] Background loop exited.")
 
     def _set_status(self, msg: str, color: str = None):
         self.lbl_status.config(text=f"  {msg}", fg=color or self.FG_DIM)
