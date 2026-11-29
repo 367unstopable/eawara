@@ -1,11 +1,12 @@
-"""
+﻿"""
 AllKey.ai Bot - Python 3.12
-Chức năng:
-  1. Create Account  - tạo mail tạm (mail.tm) → đăng ký allkey.ai → lưu JWT
-  2. Daily Check-in  - load JWT → nhận credit +2 mỗi ngày (retry 30s nếu lỗi)
+Features:
+  1. Create Account  - generate temp mail (mail.tm) -> register allkey.ai -> save JWT
+  2. Daily Check-in  - load JWT -> claim credit +2 daily (retry every 30s on failure)
+  3. Panel           - GUI dashboard via Abyss API server
 
-Dùng Selenium thuần (không cần undetected-chromedriver).
-Chrome chạy với prefs tắt ảnh, video, font để giảm CPU/RAM.
+Uses plain Selenium (no undetected-chromedriver).
+Chrome runs with images/video/audio disabled to reduce CPU/RAM usage.
 """
 
 import sys
@@ -16,57 +17,74 @@ import re
 import string
 import logging
 import threading
+import tkinter as tk
+from tkinter import ttk, messagebox
 import requests
 
 from pathlib import Path
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException, WebDriverException
 
 # ──────────────────────────────────────────────
-# Cấu hình
+# Config
 # ──────────────────────────────────────────────
 ACCOUNTS_FILE = Path("accounts.json")
 ALLKEY_URL    = "https://allkey.ai"
 MAILTM_API    = "https://api.mail.tm"
+ABYSS_BASE    = "http://ofjp1.stacloudnodes.eu.cc:36666"
+ABYSS_API_KEY = "abyss"
+ABYSS_HEADERS = {"X-API-Key": ABYSS_API_KEY, "Content-Type": "application/json"}
+CONFIG_FILE   = Path("panel_config.json")
+
+# Force UTF-8 output on Windows to prevent garbled characters
+if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%H:%M:%S",
+    handlers=[
+        logging.StreamHandler(
+            stream=open(sys.stdout.fileno(), mode="w",
+                        encoding="utf-8", errors="replace", closefd=False)
+        )
+    ],
 )
 log = logging.getLogger("AllKeyBot")
 
 
 # ══════════════════════════════════════════════
-# Khởi tạo Chrome – tắt ảnh/video/font
+# Chrome driver - images/video/audio disabled
 # ══════════════════════════════════════════════
 
 def make_driver(headless: bool = False) -> webdriver.Chrome:
     opts = Options()
 
-    # ── Tắt ảnh, video, font, plugin ──────────────────────────────────
-    # images=2 : block; javascript=1 : allow; cookies=1 : allow
+    # Block images, plugins, media at profile level
     prefs = {
         "profile.default_content_setting_values": {
-            "images":           2,   # tắt ảnh
-            "plugins":          2,   # tắt plugin (flash…)
-            "popups":           2,
-            "geolocation":      2,
-            "notifications":    2,
-            "media_stream":     2,
+            "images":        2,
+            "plugins":       2,
+            "popups":        2,
+            "geolocation":   2,
+            "notifications": 2,
+            "media_stream":  2,
         },
-        # Tắt autoplay video/audio
         "profile.managed_default_content_settings.media_stream": 2,
         "profile.content_settings.exceptions.automatic_downloads.*.setting": 2,
     }
     opts.add_experimental_option("prefs", prefs)
 
-    # ── Giảm tải hệ thống ─────────────────────────────────────────────
+    # Performance flags
     opts.add_argument("--no-sandbox")
     opts.add_argument("--disable-dev-shm-usage")
     opts.add_argument("--disable-gpu")
@@ -77,15 +95,15 @@ def make_driver(headless: bool = False) -> webdriver.Chrome:
     opts.add_argument("--disable-backgrounding-occluded-windows")
     opts.add_argument("--disable-renderer-backgrounding")
     opts.add_argument("--disable-features=TranslateUI,BlinkGenPropertyTrees")
-    opts.add_argument("--blink-settings=imagesEnabled=false")   # double-block ảnh
+    opts.add_argument("--blink-settings=imagesEnabled=false")
     opts.add_argument("--disable-web-security")
     opts.add_argument("--window-size=1280,900")
-    opts.add_argument("--mute-audio")                           # tắt âm thanh
+    opts.add_argument("--mute-audio")
 
     if headless:
         opts.add_argument("--headless=new")
 
-    # ── Ẩn dấu hiệu automation cơ bản ────────────────────────────────
+    # Hide automation flags
     opts.add_experimental_option("excludeSwitches", ["enable-automation"])
     opts.add_experimental_option("useAutomationExtension", False)
 
@@ -99,7 +117,7 @@ def make_driver(headless: bool = False) -> webdriver.Chrome:
 
 
 # ══════════════════════════════════════════════
-# Tiện ích
+# Utilities
 # ══════════════════════════════════════════════
 
 def load_accounts() -> list:
@@ -112,7 +130,7 @@ def load_accounts() -> list:
 def save_accounts(accounts: list) -> None:
     with open(ACCOUNTS_FILE, "w", encoding="utf-8") as f:
         json.dump(accounts, f, indent=2, ensure_ascii=False)
-    log.info(f"💾 Đã lưu {len(accounts)} tài khoản → {ACCOUNTS_FILE}")
+    log.info(f"[SAVED] {len(accounts)} account(s) -> {ACCOUNTS_FILE}")
 
 
 def click_js(driver, el) -> None:
@@ -124,7 +142,7 @@ def run_js(driver, script: str):
 
 
 def dismiss_continue(driver, wait: int = 5) -> None:
-    """Click nút Continue nếu xuất hiện khi load trang."""
+    """Click the Continue button if it appears on page load."""
     try:
         btn = WebDriverWait(driver, wait).until(
             EC.element_to_be_clickable((
@@ -135,24 +153,33 @@ def dismiss_continue(driver, wait: int = 5) -> None:
             ))
         )
         click_js(driver, btn)
-        log.info("▶️  Đã click Continue")
+        log.info("[OK] Clicked Continue")
         time.sleep(1)
     except TimeoutException:
-        pass  # Không có nút Continue – bình thường
+        pass
+
+
+def _load_config() -> dict:
+    if CONFIG_FILE.exists():
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {"default_email": None}
+
+
+def _save_config(cfg: dict) -> None:
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
 
 
 # ══════════════════════════════════════════════
-# Mail.tm – tạo hộp thư tạm
+# Mail.tm - temporary mailbox
 # ══════════════════════════════════════════════
 
 class MailTM:
-    # Các domain dự phòng nếu mail.tm bị rate-limit
-    FALLBACK_DOMAINS = ["mailnull.com", "yopmail.com"]
 
     def __init__(self):
         self.session = requests.Session()
         self.session.headers["Content-Type"] = "application/json"
-        # User-agent bình thường để tránh bị block ngay
         self.session.headers["User-Agent"] = (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -166,52 +193,49 @@ class MailTM:
         return "".join(random.choices(string.ascii_letters + string.digits + "!@#$", k=n))
 
     def _request(self, method: str, url: str, **kwargs):
-        """Gọi API với retry tự động khi gặp 429 (exponential backoff)."""
+        """API call with automatic exponential backoff on HTTP 429."""
         max_retries = 6
-        wait = 10  # giây bắt đầu
+        wait = 10
         for attempt in range(1, max_retries + 1):
             try:
                 r = self.session.request(method, url, timeout=20, **kwargs)
                 if r.status_code == 429:
                     retry_after = int(r.headers.get("Retry-After", wait))
                     actual_wait = max(retry_after, wait)
-                    log.warning(f"⏱️  Rate limit 429 – chờ {actual_wait}s (lần {attempt}/{max_retries})…")
+                    log.warning(f"[429] Rate limited - waiting {actual_wait}s (attempt {attempt}/{max_retries})")
                     time.sleep(actual_wait)
-                    wait = min(wait * 2, 120)  # tối đa 2 phút
+                    wait = min(wait * 2, 120)
                     continue
                 r.raise_for_status()
                 return r
-            except requests.exceptions.ConnectionError as e:
+            except requests.exceptions.ConnectionError:
                 if attempt == max_retries:
                     raise
-                log.warning(f"🔌 Lỗi kết nối – thử lại sau {wait}s…")
+                log.warning(f"[NET] Connection error - retry in {wait}s")
                 time.sleep(wait)
                 wait = min(wait * 2, 120)
-        raise RuntimeError(f"Vẫn bị rate limit sau {max_retries} lần thử: {url}")
+        raise RuntimeError(f"Still rate limited after {max_retries} attempts: {url}")
 
     def get_domain(self) -> str:
         r = self._request("GET", f"{MAILTM_API}/domains")
         members = r.json().get("hydra:member", [])
         if not members:
-            raise RuntimeError("Không lấy được domain từ mail.tm")
-        # Lọc domain đang active
+            raise RuntimeError("Could not fetch domain from mail.tm")
         active = [d["domain"] for d in members if d.get("isActive", True)]
         return active[0] if active else members[0]["domain"]
 
     def create_account(self) -> dict:
         domain = self.get_domain()
-        # Thêm random số vào username để tránh trùng
-        user = "".join(random.choices(string.ascii_lowercase, k=8)) + str(random.randint(100, 999))
+        user   = "".join(random.choices(string.ascii_lowercase, k=8)) + str(random.randint(100, 999))
         self.address  = f"{user}@{domain}"
         self.password = self._rand_pass()
 
-        log.info(f"📧 Tạo mail tạm: {self.address}")
-        r = self._request(
+        log.info(f"[MAIL] Creating temp mailbox: {self.address}")
+        self._request(
             "POST", f"{MAILTM_API}/accounts",
             json={"address": self.address, "password": self.password},
         )
-        log.info(f"✅ Tạo tài khoản mail thành công")
-        # Chờ nhẹ trước khi auth để tránh 429 tiếp
+        log.info("[MAIL] Mailbox created OK")
         time.sleep(3)
         self._auth()
         return {"address": self.address, "password": self.password}
@@ -223,14 +247,13 @@ class MailTM:
         )
         self._token = r.json()["token"]
         self.session.headers["Authorization"] = f"Bearer {self._token}"
-        log.info("🔑 Auth mail.tm thành công")
+        log.info("[MAIL] Auth OK")
 
     def wait_for_otp(self, timeout: int = 180) -> str:
-        """Poll hộp thư, trả về OTP 6 số. Poll mỗi 10s để tránh 429."""
-        log.info("⏳ Đang chờ OTP từ mail.tm (poll mỗi 10s)…")
+        """Poll inbox every 10s, return 6-digit OTP when found."""
+        log.info("[OTP] Waiting for OTP from mail.tm (polling every 10s)...")
         deadline = time.time() + timeout
         seen: set = set()
-        poll_interval = 10  # giây – đủ chậm để không bị 429
 
         while time.time() < deadline:
             try:
@@ -241,46 +264,46 @@ class MailTM:
                         continue
                     seen.add(mid)
                     detail = self._request("GET", f"{MAILTM_API}/messages/{mid}").json()
-                    body = detail.get("text", "") or detail.get("html", "") or ""
-                    hits = re.findall(r"\b(\d{6})\b", body)
+                    body   = detail.get("text", "") or detail.get("html", "") or ""
+                    hits   = re.findall(r"\b(\d{6})\b", body)
                     if hits:
-                        log.info(f"✅ OTP: {hits[0]}")
+                        log.info(f"[OTP] Received: {hits[0]}")
                         return hits[0]
             except Exception as e:
-                log.warning(f"⚠️  Lỗi khi poll mail: {e} – thử lại sau {poll_interval}s")
+                log.warning(f"[OTP] Poll error: {e} - retrying in 10s")
 
-            remaining = deadline - time.time()
-            log.info(f"   Chưa có OTP – còn {int(remaining)}s…")
-            time.sleep(poll_interval)
+            remaining = int(deadline - time.time())
+            log.info(f"[OTP] No mail yet - {remaining}s remaining")
+            time.sleep(10)
 
-        raise TimeoutError("Hết thời gian chờ OTP")
+        raise TimeoutError("OTP wait timeout")
 
 
 # ══════════════════════════════════════════════
-# Chức năng 1 – Tạo tài khoản
+# Feature 1 - Create Account
 # ══════════════════════════════════════════════
 
 def create_account() -> None:
-    log.info("═" * 50)
-    log.info("🆕  TẠO TÀI KHOẢN ALLKEY.AI")
-    log.info("═" * 50)
+    log.info("=" * 50)
+    log.info("NEW ACCOUNT - allkey.ai")
+    log.info("=" * 50)
 
     mailtm    = MailTM()
     mail_info = mailtm.create_account()
     email     = mail_info["address"]
 
-    driver = make_driver(headless=False)
+    driver    = make_driver(headless=False)
     jwt_token = None
 
     try:
-        # Mở trang
-        log.info(f"🌐 Mở {ALLKEY_URL}")
+        # Open site
+        log.info(f"[BROWSER] Opening {ALLKEY_URL}")
         driver.get(ALLKEY_URL)
         time.sleep(2)
         dismiss_continue(driver)
 
         # Click Sign In
-        log.info("🔐 Click Sign In…")
+        log.info("[BROWSER] Clicking Sign In...")
         sign_in_btn = WebDriverWait(driver, 20).until(
             EC.element_to_be_clickable((
                 By.XPATH,
@@ -292,8 +315,8 @@ def create_account() -> None:
         click_js(driver, sign_in_btn)
         time.sleep(1.5)
 
-        # Nhập email
-        log.info(f"📝 Nhập email: {email}")
+        # Enter email
+        log.info(f"[BROWSER] Entering email: {email}")
         email_input = WebDriverWait(driver, 15).until(
             EC.visibility_of_element_located((By.CSS_SELECTOR, "input[type='email']"))
         )
@@ -302,17 +325,14 @@ def create_account() -> None:
         time.sleep(0.5)
 
         # Click Send Code
-        log.info("📨 Click Send Code…")
+        log.info("[BROWSER] Clicking Send Code...")
         send_btn = WebDriverWait(driver, 10).until(
-            EC.element_to_be_clickable((
-                By.XPATH,
-                "//button[contains(.,'Send Code')]"
-            ))
+            EC.element_to_be_clickable((By.XPATH, "//button[contains(.,'Send Code')]"))
         )
         click_js(driver, send_btn)
         time.sleep(2)
 
-        # Lấy OTP song song (không block trình duyệt)
+        # Fetch OTP in background thread (non-blocking)
         otp_result = {"value": None, "error": None}
 
         def fetch_otp():
@@ -326,12 +346,12 @@ def create_account() -> None:
         t.join(timeout=130)
 
         if not otp_result["value"]:
-            raise RuntimeError(f"Không lấy được OTP: {otp_result['error']}")
+            raise RuntimeError(f"Failed to get OTP: {otp_result['error']}")
 
         otp = otp_result["value"]
 
-        # Nhập OTP
-        log.info(f"🔢 Nhập OTP: {otp}")
+        # Enter OTP
+        log.info(f"[BROWSER] Entering OTP: {otp}")
         otp_input = WebDriverWait(driver, 15).until(
             EC.visibility_of_element_located((
                 By.CSS_SELECTOR, "input[placeholder='Verification Code']"
@@ -343,23 +363,33 @@ def create_account() -> None:
             time.sleep(0.08)
         time.sleep(1)
 
-        # Submit nếu có nút
+        # Click Sign In button (appears after OTP input)
+        log.info("[BROWSER] Clicking Sign In after OTP...")
         try:
-            verify_btn = WebDriverWait(driver, 8).until(
+            signin_btn = WebDriverWait(driver, 10).until(
                 EC.element_to_be_clickable((
                     By.XPATH,
-                    "//button[contains(.,'Verify') or contains(.,'Sign In') or contains(.,'Continue')]"
+                    "//button["
+                    "  contains(@class,'bg-primary') and "
+                    "  contains(@class,'rounded-xl') and "
+                    "  (contains(.,'Sign In') or contains(.,'Verify') or contains(.,'Continue'))"
+                    "]"
                 ))
             )
-            click_js(driver, verify_btn)
-            log.info("✅ Submit OTP")
+            # Wait for button to become enabled (disabled while OTP incomplete)
+            for _ in range(20):
+                if not driver.execute_script("return arguments[0].disabled;", signin_btn):
+                    break
+                time.sleep(0.3)
+            click_js(driver, signin_btn)
+            log.info("[BROWSER] Sign In clicked OK")
         except TimeoutException:
-            log.info("ℹ️  Tự submit (site tự detect OTP đủ 6 ký tự)")
+            log.info("[BROWSER] No Sign In button found - site auto-submitted")
 
         time.sleep(3)
 
-        # Lấy JWT
-        log.info("🔑 Lấy JWT token…")
+        # Extract JWT from localStorage
+        log.info("[AUTH] Extracting JWT token...")
         for _ in range(12):
             jwt_token = run_js(driver, "return localStorage.getItem('session_token');")
             if jwt_token:
@@ -367,27 +397,27 @@ def create_account() -> None:
             time.sleep(2)
 
         if not jwt_token:
-            raise RuntimeError("Không lấy được session_token từ localStorage")
+            raise RuntimeError("session_token not found in localStorage")
 
-        log.info(f"✅ JWT: {jwt_token[:50]}…")
+        log.info(f"[AUTH] JWT: {jwt_token[:50]}...")
 
-        # Lưu
+        # Save to accounts.json
         accounts = load_accounts()
         accounts.append({
-            "email":   email,
+            "email":    email,
             "password": mail_info["password"],
-            "jwt":     jwt_token,
-            "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "jwt":      jwt_token,
+            "created":  time.strftime("%Y-%m-%d %H:%M:%S"),
         })
         save_accounts(accounts)
 
     finally:
         driver.quit()
-        log.info("🏁 Xong tạo tài khoản\n")
+        log.info("[DONE] Account creation finished\n")
 
 
 # ══════════════════════════════════════════════
-# Chức năng 2 – Daily Check-in (retry 30s)
+# Feature 2 - Daily Check-in (retry every 30s)
 # ══════════════════════════════════════════════
 
 CHECKIN_JS = """
@@ -396,19 +426,19 @@ return (async () => {
 
     const creditBtn = [...document.querySelectorAll("button")]
         .find(b => b.querySelector('svg path[d^="M13 2L3 14"]'));
-    if (!creditBtn) return { ok: false, msg: "Không tìm thấy nút Credit" };
+    if (!creditBtn) return { ok: false, msg: "Credit button not found" };
     creditBtn.click();
     await sleep(600);
 
     const dailyBtn = [...document.querySelectorAll("button")]
         .find(b => b.innerText.trim() === "Daily Check-in");
-    if (!dailyBtn) return { ok: false, msg: "Không tìm thấy Daily Check-in" };
+    if (!dailyBtn) return { ok: false, msg: "Daily Check-in button not found" };
     dailyBtn.click();
     await sleep(1000);
 
     const h2 = [...document.querySelectorAll("h2")]
         .find(el => el.textContent.trim() === "Daily Check-in");
-    if (!h2) return { ok: false, msg: "Cửa sổ Daily Check-in chưa mở" };
+    if (!h2) return { ok: false, msg: "Daily Check-in modal not open" };
 
     const modal = h2.closest("div.relative.w-full.max-w-sm") || h2.parentElement.parentElement;
 
@@ -416,9 +446,9 @@ return (async () => {
         .find(b => /Check in\\s*\\+\\s*2/i.test(b.innerText));
 
     if (!claimBtn)
-        return { ok: false, msg: "Không có nút nhận thưởng hoặc đã Check-in hôm nay" };
+        return { ok: false, msg: "Claim button not found or already checked in today" };
     if (claimBtn.disabled)
-        return { ok: false, msg: "Đã Check-in hoặc nút đang bị khóa" };
+        return { ok: false, msg: "Already checked in or button locked" };
 
     claimBtn.click();
     await sleep(1500);
@@ -427,7 +457,6 @@ return (async () => {
 """
 
 GET_CREDIT_JS = """
-// Tìm nút credit bằng attribute/text thay vì class có dấu chấm gây lỗi selector
 const allBtns = [...document.querySelectorAll("button")];
 const btn = allBtns.find(b => {
     const sp = b.querySelector('span.text-xs');
@@ -446,7 +475,7 @@ return false;
 
 
 def daily_checkin_loop(jwt: str, email: str, interval: int = 30) -> None:
-    log.info(f"🔄 Daily Check-in: {email}")
+    log.info(f"[CHECKIN] Starting for: {email}")
     driver = make_driver(headless=False)
 
     try:
@@ -454,40 +483,40 @@ def daily_checkin_loop(jwt: str, email: str, interval: int = 30) -> None:
         time.sleep(2)
         dismiss_continue(driver)
 
-        log.info("💉 Inject JWT…")
+        log.info("[CHECKIN] Injecting JWT...")
         if not driver.execute_script(INJECT_JWT_JS, jwt):
-            raise ValueError("JWT rỗng hoặc không hợp lệ")
+            raise ValueError("JWT is empty or invalid")
         driver.refresh()
         time.sleep(3)
         dismiss_continue(driver)
 
         credit_before = run_js(driver, GET_CREDIT_JS)
-        log.info(f"⚡ Credit hiện tại: {credit_before}")
+        log.info(f"[CHECKIN] Current credit: {credit_before}")
 
         attempt = 0
         while True:
             attempt += 1
-            log.info(f"🎯 Lần #{attempt}…")
+            log.info(f"[CHECKIN] Attempt #{attempt}...")
             try:
                 result = run_js(driver, CHECKIN_JS)
-                log.info(f"   JS: {result}")
+                log.info(f"[CHECKIN] JS result: {result}")
 
                 if result and result.get("ok"):
                     time.sleep(2)
                     credit_after = run_js(driver, GET_CREDIT_JS)
-                    log.info(f"✅ Thành công! Credit: {credit_before} → {credit_after}")
+                    log.info(f"[CHECKIN] Success! Credit: {credit_before} -> {credit_after}")
                     _update_credit(email, credit_after)
                     break
 
-                msg = (result or {}).get("msg", "Lỗi không xác định")
-                if any(k in msg for k in ["đã Check-in", "hôm nay", "bị khóa"]):
-                    log.info(f"ℹ️  {msg} – dừng retry")
+                msg = (result or {}).get("msg", "Unknown error")
+                if any(k in msg.lower() for k in ["already", "today", "locked"]):
+                    log.info(f"[CHECKIN] {msg} - stopping retry")
                     break
 
-                log.warning(f"⚠️  {msg} – thử lại sau {interval}s…")
+                log.warning(f"[CHECKIN] {msg} - retrying in {interval}s...")
 
             except WebDriverException as e:
-                log.error(f"❌ WebDriver: {e} – thử lại sau {interval}s…")
+                log.error(f"[CHECKIN] WebDriver error: {e} - retrying in {interval}s...")
 
             time.sleep(interval)
             try:
@@ -499,7 +528,7 @@ def daily_checkin_loop(jwt: str, email: str, interval: int = 30) -> None:
 
     finally:
         driver.quit()
-        log.info(f"🏁 Xong Check-in: {email}\n")
+        log.info(f"[DONE] Check-in finished: {email}\n")
 
 
 def _update_credit(email: str, credit) -> None:
@@ -514,81 +543,448 @@ def _update_credit(email: str, credit) -> None:
 def run_checkin_all(interval: int = 30) -> None:
     accounts = load_accounts()
     if not accounts:
-        log.error("❌ Chưa có tài khoản. Chạy chức năng 1 trước.")
+        log.error("[ERROR] No accounts found. Run feature 1 first.")
         return
-    log.info(f"📋 {len(accounts)} tài khoản")
+    log.info(f"[CHECKIN] Running for {len(accounts)} account(s)")
     for acc in accounts:
         jwt   = acc.get("jwt")
         email = acc.get("email", "?")
         if not jwt:
-            log.warning(f"⏭️  Bỏ qua {email} – thiếu JWT")
+            log.warning(f"[SKIP] No JWT for {email}")
             continue
         daily_checkin_loop(jwt=jwt, email=email, interval=interval)
 
 
 # ══════════════════════════════════════════════
-# Chức năng 3 – Upload accounts lên Abyss API
+# Auto-sync to Abyss (runs silently in background)
 # ══════════════════════════════════════════════
 
-ABYSS_BASE    = "http://ofjp1.stacloudnodes.eu.cc:36666"
-ABYSS_API_KEY = "abyss"
+def _abyss_get_existing_emails() -> set:
+    """Fetch emails already on Abyss server."""
+    try:
+        r = requests.get(
+            f"{ABYSS_BASE}/api/dashboard/accounts",
+            headers={"X-API-Key": ABYSS_API_KEY},
+            params={"page_size": 500},
+            timeout=10,
+        )
+        r.raise_for_status()
+        return {a["email"] for a in r.json().get("accounts", [])}
+    except Exception:
+        return set()
 
 
-def upload_accounts() -> None:
-    accounts = load_accounts()
-    if not accounts:
-        log.error("❌ Chưa có tài khoản trong accounts.json")
+def auto_sync_accounts() -> None:
+    """
+    Check accounts.json against Abyss server.
+    Only upload accounts not yet present. Runs silently (no exceptions raised).
+    """
+    local = load_accounts()
+    if not local:
         return
 
-    # Chuẩn hoá payload – đảm bảo đủ field, thêm id tự tăng nếu chưa có
-    payload_list = []
-    for i, acc in enumerate(accounts, 1):
-        payload_list.append({
-            "id":           acc.get("id", i),
-            "email":        acc.get("email", ""),
-            "password":     acc.get("password", ""),
-            "jwt":          acc.get("jwt", ""),
-            "created":      acc.get("created", ""),
-            "last_credit":  acc.get("last_credit", None),
-            "last_checkin": acc.get("last_checkin", None),
-        })
+    existing = _abyss_get_existing_emails()
+    new_accs  = [a for a in local if a.get("email") not in existing]
 
-    # Gán lại id vào file nếu chưa có
-    changed = False
-    for i, acc in enumerate(accounts, 1):
-        if "id" not in acc:
-            acc["id"] = i
-            changed = True
-    if changed:
-        save_accounts(accounts)
+    if not new_accs:
+        log.info("[SYNC] All accounts already synced to Abyss.")
+        return
 
-    log.info(f"📤 Uploading {len(payload_list)} tài khoản lên Abyss API…")
-    log.info(f"   URL: {ABYSS_BASE}/api/accounts")
+    # Assign id if missing
+    for i, acc in enumerate(local, 1):
+        acc.setdefault("id", i)
+    save_accounts(local)
 
+    payload = [
+        {
+            "email":        a.get("email", ""),
+            "password":     a.get("password", ""),
+            "jwt":          a.get("jwt", ""),
+            "created":      a.get("created", ""),
+            "last_credit":  a.get("last_credit", None),
+            "last_checkin": a.get("last_checkin", None),
+        }
+        for a in new_accs
+    ]
+
+    log.info(f"[SYNC] Uploading {len(payload)} new account(s) to Abyss...")
     try:
         r = requests.post(
             f"{ABYSS_BASE}/api/accounts",
-            headers={
-                "X-API-Key":    ABYSS_API_KEY,
-                "Content-Type": "application/json",
-            },
-            json={"accounts": payload_list},
+            headers={"X-API-Key": ABYSS_API_KEY, "Content-Type": "application/json"},
+            json={"accounts": payload},
             timeout=20,
         )
         if r.status_code in (200, 201):
-            log.info(f"✅ Upload thành công! Status: {r.status_code}")
-            try:
-                log.info(f"   Response: {r.json()}")
-            except Exception:
-                log.info(f"   Response: {r.text[:200]}")
+            log.info(f"[SYNC] OK - {len(payload)} account(s) uploaded.")
         else:
-            log.error(f"❌ Server trả về {r.status_code}: {r.text[:300]}")
-    except requests.exceptions.ConnectionError:
-        log.error(f"❌ Không kết nối được tới {ABYSS_BASE} – kiểm tra mạng/server")
-    except requests.exceptions.Timeout:
-        log.error("❌ Request timeout sau 20s")
+            log.warning(f"[SYNC] HTTP {r.status_code} - {r.text[:200]}")
     except Exception as e:
-        log.error(f"❌ Lỗi không xác định: {e}")
+        log.warning(f"[SYNC] Failed: {e}")
+
+
+# ══════════════════════════════════════════════
+# Abyss API helpers
+# ══════════════════════════════════════════════
+
+def _fetch_panel_accounts(page: int = 1, page_size: int = 100) -> dict:
+    r = requests.get(
+        f"{ABYSS_BASE}/api/dashboard/accounts",
+        headers=ABYSS_HEADERS,
+        params={"page": page, "page_size": page_size},
+        timeout=10,
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+# ══════════════════════════════════════════════
+# GUI Panel - AbyssPanel (tkinter)
+# ══════════════════════════════════════════════
+
+class AbyssPanel:
+
+    # Color palette (GitHub dark)
+    BG       = "#0b0f17"
+    BG2      = "#121826"
+    BG3      = "#1b2333"
+    BORDER   = "#263045"
+    ACCENT   = "#6cb6ff"
+    GREEN    = "#3fb950"
+    YELLOW   = "#e3b341"
+    RED      = "#f85149"
+    FG       = "#e6edf3"
+    FG_DIM   = "#8b98a9"
+    SEL_BG   = "#1f3a5f"
+    SEL_FG   = "#ffffff"
+    ROW_ODD  = "#121826"
+    ROW_EVEN = "#161e2e"
+    BTN_BG   = "#238636"
+    BTN2_BG  = "#1f6feb"
+    BTN3_BG  = "#8250df"
+
+    def __init__(self):
+        self.root = tk.Tk()
+        self.root.title("ABYSS PANEL - AllKey.ai")
+        self.root.configure(bg=self.BG)
+        self.root.geometry("960x600")
+        self.root.minsize(800, 480)
+
+        self._setup_fonts()
+
+        self.accounts       = []
+        self.cfg            = _load_config()
+        self.default_email  = self.cfg.get("default_email")
+        self.selected_email = None
+
+        self._build_ui()
+        self._reload()
+        self.root.after(500, self._auto_select_default)
+
+    # ── Fonts ─────────────────────────────────
+
+    def _setup_fonts(self):
+        from tkinter import font as tkfont
+        avail = set(tkfont.families())
+        base = next((f for f in ("Segoe UI", "Inter", "Helvetica Neue",
+                                 "Roboto", "Arial") if f in avail), "TkDefaultFont")
+        mono = next((f for f in ("JetBrains Mono", "Cascadia Code",
+                                 "Consolas", "Menlo", "Courier New")
+                     if f in avail), "TkFixedFont")
+        self.FONT      = (base, 10)
+        self.FONT_B    = (base, 10, "bold")
+        self.FONT_S    = (base, 9)
+        self.FONT_H    = (base, 17, "bold")
+        self.FONT_NUM  = (base, 20, "bold")
+        self.FONT_MONO = (mono, 10)
+
+    # ── Helpers ───────────────────────────────
+
+    @staticmethod
+    def _shade(hex_color: str, amt: int) -> str:
+        c = hex_color.lstrip("#")
+        r, g, b = (int(c[i:i+2], 16) for i in (0, 2, 4))
+        r, g, b = (max(0, min(255, v + amt)) for v in (r, g, b))
+        return f"#{r:02x}{g:02x}{b:02x}"
+
+    def _make_btn(self, parent, text, bg, cmd, fg="#ffffff"):
+        hover = self._shade(bg, 28)
+        btn = tk.Button(parent, text=text, bg=bg, fg=fg,
+                        font=self.FONT_B, relief="flat", bd=0,
+                        padx=18, pady=8, cursor="hand2",
+                        activebackground=hover, activeforeground=fg,
+                        command=cmd)
+        btn.bind("<Enter>", lambda e: btn.config(bg=hover))
+        btn.bind("<Leave>", lambda e: btn.config(bg=bg))
+        return btn
+
+    def _make_card(self, parent, title, accent):
+        card = tk.Frame(parent, bg=self.BG2,
+                        highlightthickness=1, highlightbackground=self.BORDER)
+        tk.Frame(card, bg=accent, width=4).pack(side="left", fill="y")
+        inner = tk.Frame(card, bg=self.BG2, padx=16, pady=10)
+        inner.pack(side="left", fill="both", expand=True)
+        tk.Label(inner, text=title.upper(), bg=self.BG2,
+                 fg=self.FG_DIM, font=self.FONT_S).pack(anchor="w")
+        value = tk.Label(inner, text="0", bg=self.BG2,
+                         fg=self.FG, font=self.FONT_NUM)
+        value.pack(anchor="w")
+        return card, value
+
+    # ── Build UI ──────────────────────────────
+
+    def _build_ui(self):
+        # Header bar
+        hdr   = tk.Frame(self.root, bg=self.BG2)
+        hdr.pack(fill="x")
+        inner = tk.Frame(hdr, bg=self.BG2, padx=20, pady=14)
+        inner.pack(fill="x")
+
+        title_box = tk.Frame(inner, bg=self.BG2)
+        title_box.pack(side="left")
+        tk.Label(title_box, text="ABYSS PANEL", bg=self.BG2,
+                 fg=self.ACCENT, font=self.FONT_H).pack(anchor="w")
+        tk.Label(title_box, text="AllKey.ai - Account Manager",
+                 bg=self.BG2, fg=self.FG_DIM, font=self.FONT_S).pack(anchor="w")
+
+        self._make_btn(inner, "Reload", self.BG3,
+                       self._reload, fg=self.FG).pack(side="right")
+
+        # Accent divider
+        tk.Frame(self.root, bg=self.ACCENT, height=2).pack(fill="x")
+
+        # Stat cards
+        stats = tk.Frame(self.root, bg=self.BG)
+        stats.pack(fill="x", padx=16, pady=(14, 0))
+        stats.columnconfigure((0, 1), weight=1, uniform="c")
+        c1, self.lbl_total  = self._make_card(stats, "Accounts",      self.ACCENT)
+        c2, self.lbl_credit = self._make_card(stats, "Total Credit",  self.YELLOW)
+        c1.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        c2.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+
+        # Status bar (packed to bottom first so it stays there)
+        self.lbl_status = tk.Label(self.root, text="",
+                                   bg=self.BG2, fg=self.FG_DIM,
+                                   font=self.FONT_S, anchor="w",
+                                   padx=16, pady=6)
+        self.lbl_status.pack(fill="x", side="bottom")
+
+        # Button bar
+        btn_bar = tk.Frame(self.root, bg=self.BG)
+        btn_bar.pack(fill="x", side="bottom", padx=16, pady=12)
+
+        self._make_btn(btn_bar, "Login",
+                       self.BTN2_BG, self._btn_login).pack(side="left", padx=(0, 8))
+        self._make_btn(btn_bar, "Claim Credit",
+                       self.BTN_BG, self._btn_checkin).pack(side="left", padx=8)
+        self._make_btn(btn_bar, "Set Default",
+                       self.BTN3_BG, self._btn_set_default).pack(side="left", padx=8)
+        self._make_btn(btn_bar, "Close",
+                       self.BG3, self.root.destroy,
+                       fg=self.FG_DIM).pack(side="right")
+
+        # Account table
+        tbl_frame = tk.Frame(self.root, bg=self.BG2,
+                             highlightthickness=1, highlightbackground=self.BORDER)
+        tbl_frame.pack(fill="both", expand=True, padx=16, pady=(14, 0))
+
+        cols = ("default", "id", "email", "credit", "checkin")
+        self.tree = ttk.Treeview(tbl_frame, columns=cols,
+                                 show="headings", selectmode="browse")
+
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("Treeview",
+                        background=self.BG2, foreground=self.FG,
+                        fieldbackground=self.BG2, font=self.FONT,
+                        rowheight=34, borderwidth=0)
+        style.configure("Treeview.Heading",
+                        background=self.BG3, foreground=self.ACCENT,
+                        font=self.FONT_B, relief="flat",
+                        padding=(8, 8), borderwidth=0)
+        style.map("Treeview",
+                  background=[("selected", self.SEL_BG)],
+                  foreground=[("selected", self.SEL_FG)])
+        style.map("Treeview.Heading",
+                  background=[("active", self.BORDER)])
+        style.configure("Vertical.TScrollbar",
+                        background=self.BG3, troughcolor=self.BG2,
+                        bordercolor=self.BG2, arrowcolor=self.FG_DIM,
+                        lightcolor=self.BG3, darkcolor=self.BG3, relief="flat")
+        style.map("Vertical.TScrollbar",
+                  background=[("active", self.BORDER)])
+
+        heads = {
+            "default": "Default",
+            "id":      "#",
+            "email":   "Email",
+            "credit":  "Credit",
+            "checkin": "Last Check-in",
+        }
+        for k, t in heads.items():
+            self.tree.heading(k, text=t)
+
+        self.tree.column("default", width=70,  anchor="center", stretch=False)
+        self.tree.column("id",      width=50,  anchor="center", stretch=False)
+        self.tree.column("email",   width=340, anchor="w")
+        self.tree.column("credit",  width=90,  anchor="center", stretch=False)
+        self.tree.column("checkin", width=180, anchor="center")
+
+        self.tree.tag_configure("odd",         background=self.ROW_ODD,  foreground=self.FG)
+        self.tree.tag_configure("even",        background=self.ROW_EVEN, foreground=self.FG)
+        self.tree.tag_configure("default_row", background="#12301f",     foreground=self.GREEN)
+
+        sb = ttk.Scrollbar(tbl_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self.tree.bind("<Double-1>", lambda e: self._btn_login())
+
+    # ── Data ──────────────────────────────────
+
+    def _reload(self):
+        self._set_status("Loading data from Abyss server...", self.FG_DIM)
+
+        def fetch():
+            try:
+                data          = _fetch_panel_accounts()
+                self.accounts = data.get("accounts", [])
+                total         = data.get("total", len(self.accounts))
+                total_credit  = data.get("total_credit", 0)
+                self.root.after(0, lambda: self._populate(total, total_credit))
+            except Exception as e:
+                self.root.after(0, lambda: self._set_status(
+                    f"Load error: {e}", self.RED))
+
+        threading.Thread(target=fetch, daemon=True).start()
+
+    def _populate(self, total: int, total_credit: int):
+        self.tree.delete(*self.tree.get_children())
+        for i, acc in enumerate(self.accounts, 1):
+            email   = acc.get("email", "")
+            credit  = acc.get("last_credit", "-")
+            checkin = (acc.get("last_checkin") or "-")[:19]
+            is_def  = (email == self.default_email)
+            tick    = "[DEFAULT]" if is_def else ""
+            tag     = "default_row" if is_def else ("odd" if i % 2 else "even")
+            self.tree.insert("", "end", iid=str(i),
+                             values=(tick, i, email, credit, checkin),
+                             tags=(tag,))
+        self.lbl_total.config(text=str(total))
+        self.lbl_credit.config(text=str(total_credit))
+        self._set_status("Data updated.", self.GREEN)
+        self._auto_select_default()
+
+    def _auto_select_default(self):
+        for item in self.tree.get_children():
+            vals = self.tree.item(item, "values")
+            if len(vals) >= 3 and vals[2] == self.default_email:
+                self.tree.selection_set(item)
+                self.tree.focus(item)
+                self.tree.see(item)
+                self.selected_email = self.default_email
+                break
+
+    def _on_select(self, _=None):
+        sel = self.tree.selection()
+        if sel:
+            vals = self.tree.item(sel[0], "values")
+            if len(vals) >= 3:
+                self.selected_email = vals[2]
+
+    # ── Actions ───────────────────────────────
+
+    def _get_local_acc(self):
+        if not self.selected_email:
+            messagebox.showwarning("No Selection", "Please select an account first.")
+            return None
+        local = load_accounts()
+        acc   = next((a for a in local if a.get("email") == self.selected_email), None)
+        if not acc:
+            messagebox.showerror(
+                "Not Found",
+                f"No JWT found for:\n{self.selected_email}\n\n"
+                "Run feature 1 (Create Account) first."
+            )
+            return None
+        return acc
+
+    def _btn_login(self):
+        acc = self._get_local_acc()
+        if not acc:
+            return
+        self._set_status(f"Opening Chrome for {acc['email']}...", self.ACCENT)
+
+        def run():
+            driver = make_driver(headless=False)
+            try:
+                driver.get(ALLKEY_URL)
+                time.sleep(2)
+                dismiss_continue(driver)
+                driver.execute_script(
+                    "const t=arguments[0]; t && localStorage.setItem('session_token',t);",
+                    acc["jwt"]
+                )
+                driver.refresh()
+                time.sleep(2)
+                dismiss_continue(driver)
+                self.root.after(0, lambda: self._set_status(
+                    f"Logged in: {acc['email']}", self.GREEN))
+            except Exception as e:
+                self.root.after(0, lambda: self._set_status(f"Error: {e}", self.RED))
+                driver.quit()
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _btn_checkin(self):
+        acc = self._get_local_acc()
+        if not acc:
+            return
+        self._set_status(f"Running check-in for {acc['email']}...", self.YELLOW)
+        threading.Thread(
+            target=daily_checkin_loop,
+            kwargs={"jwt": acc["jwt"], "email": acc["email"], "interval": 30},
+            daemon=True,
+        ).start()
+        self.root.after(4000, self._reload)
+
+    def _btn_set_default(self):
+        if not self.selected_email:
+            messagebox.showwarning("No Selection", "Please select an account first.")
+            return
+        self.default_email        = self.selected_email
+        self.cfg["default_email"] = self.selected_email
+        _save_config(self.cfg)
+        self._set_status(f"Default set: {self.selected_email}", self.GREEN)
+        self._populate(
+            len(self.accounts),
+            sum(a.get("last_credit", 0) or 0 for a in self.accounts)
+        )
+
+    def _set_status(self, msg: str, color: str = None):
+        self.lbl_status.config(text=f"  {msg}", fg=color or self.FG_DIM)
+
+    def run(self):
+        self.root.mainloop()
+
+
+def show_panel():
+    """Open GUI panel. Auto-start check-in for default account if set."""
+    cfg  = _load_config()
+    defl = cfg.get("default_email")
+    if defl:
+        local = load_accounts()
+        acc   = next((a for a in local if a.get("email") == defl), None)
+        if acc:
+            log.info(f"[AUTO] Starting default account: {defl}")
+            threading.Thread(
+                target=daily_checkin_loop,
+                kwargs={"jwt": acc["jwt"], "email": acc["email"], "interval": 30},
+                daemon=True,
+            ).start()
+    AbyssPanel().run()
 
 
 # ══════════════════════════════════════════════
@@ -596,47 +992,51 @@ def upload_accounts() -> None:
 # ══════════════════════════════════════════════
 
 BANNER = """
-╔══════════════════════════════════════════════╗
-║          AllKey.ai Bot  –  Python 3.12       ║
-╠══════════════════════════════════════════════╣
-║  1. Tạo tài khoản mới  (Create Account)      ║
-║  2. Daily Check-in     (Nhận Credit +2)      ║
-║  3. Upload lên Abyss API Server              ║
-║  0. Thoát                                    ║
-╚══════════════════════════════════════════════╝
++----------------------------------------------+
+|       AllKey.ai Bot  -  Python 3.12          |
++----------------------------------------------+
+|  1. Create Account                           |
+|  2. Daily Check-in  (Claim Credit +2)        |
+|  0. Panel  (Abyss Dashboard)                 |
++----------------------------------------------+
 """
 
 
 def main() -> None:
     print(BANNER)
-    choice = input("Chọn chức năng (0/1/2/3): ").strip()
+    # Auto-sync accounts to Abyss on every startup
+    threading.Thread(target=auto_sync_accounts, daemon=True).start()
+
+    choice = input("Select (0/1/2): ").strip()
 
     if choice == "1":
-        n = int(input("Tạo bao nhiêu tài khoản? [1]: ").strip() or "1")
+        n = int(input("How many accounts to create? [1]: ").strip() or "1")
         for i in range(n):
-            log.info(f"--- Tài khoản {i+1}/{n} ---")
+            log.info(f"--- Account {i+1}/{n} ---")
             try:
                 create_account()
+                threading.Thread(target=auto_sync_accounts, daemon=True).start()
             except Exception as e:
-                log.error(f"❌ Lỗi #{i+1}: {e}")
-                if input("Thử lại? (y/n): ").strip().lower() == "y":
+                log.error(f"[ERROR] Account #{i+1}: {e}")
+                if input("Retry? (y/n): ").strip().lower() == "y":
                     try:
                         create_account()
+                        threading.Thread(target=auto_sync_accounts, daemon=True).start()
                     except Exception as e2:
-                        log.error(f"❌ Thất bại lần 2: {e2}")
+                        log.error(f"[ERROR] Retry failed: {e2}")
 
     elif choice == "2":
         accounts = load_accounts()
         if not accounts:
-            log.error("❌ Chưa có tài khoản. Chạy chức năng 1 trước.")
+            log.error("[ERROR] No accounts found. Run feature 1 first.")
             sys.exit(1)
 
-        print(f"\nDanh sách tài khoản ({len(accounts)}):")
+        print(f"\nAccounts ({len(accounts)} total):")
         for i, acc in enumerate(accounts, 1):
-            print(f"  [{i}] {acc['email']}  |  Credit: {acc.get('last_credit','?')}  |  Check-in: {acc.get('last_checkin','chưa có')}")
+            print(f"  [{i}] {acc['email']}  |  Credit: {acc.get('last_credit','?')}  |  Check-in: {acc.get('last_checkin','never')}")
 
-        sel      = input("\nChọn (số thứ tự / 'all'): ").strip().lower()
-        interval = int(input("Retry interval giây [30]: ").strip() or "30")
+        sel      = input("\nSelect (number / 'all'): ").strip().lower()
+        interval = int(input("Retry interval in seconds [30]: ").strip() or "30")
 
         if sel == "all":
             run_checkin_all(interval=interval)
@@ -645,16 +1045,13 @@ def main() -> None:
                 acc = accounts[int(sel) - 1]
                 daily_checkin_loop(jwt=acc["jwt"], email=acc["email"], interval=interval)
             except (ValueError, IndexError):
-                log.error("❌ Lựa chọn không hợp lệ")
-
-    elif choice == "3":
-        upload_accounts()
+                log.error("[ERROR] Invalid selection")
 
     elif choice == "0":
-        print("👋 Thoát.")
+        show_panel()
 
     else:
-        log.error("❌ Không hợp lệ")
+        log.error("[ERROR] Invalid choice")
         main()
 
 
