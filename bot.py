@@ -66,6 +66,7 @@ log = logging.getLogger("AllKeyBot")
 
 # ══════════════════════════════════════════════
 # Chrome driver - images/video/audio disabled
+# (used for account creation & auto check-in)
 # ══════════════════════════════════════════════
 
 def make_driver(headless: bool = False) -> webdriver.Chrome:
@@ -104,6 +105,40 @@ def make_driver(headless: bool = False) -> webdriver.Chrome:
 
     if headless:
         opts.add_argument("--headless=new")
+
+    # Hide automation flags
+    opts.add_experimental_option("excludeSwitches", ["enable-automation"])
+    opts.add_experimental_option("useAutomationExtension", False)
+
+    driver = webdriver.Chrome(options=opts)
+    driver.execute_cdp_cmd(
+        "Page.addScriptToEvaluateOnNewDocument",
+        {"source": "Object.defineProperty(navigator,'webdriver',{get:()=>undefined})"}
+    )
+    driver.set_page_load_timeout(60)
+    return driver
+
+
+def make_driver_full() -> webdriver.Chrome:
+    """
+    Chrome with full media support - images, video, audio all enabled.
+    Used when opening an account from the panel GUI for normal browsing.
+    """
+    opts = Options()
+
+    # Only block popups and notifications - allow everything else
+    prefs = {
+        "profile.default_content_setting_values": {
+            "popups":        2,
+            "notifications": 2,
+        },
+    }
+    opts.add_experimental_option("prefs", prefs)
+
+    opts.add_argument("--no-sandbox")
+    opts.add_argument("--disable-dev-shm-usage")
+    opts.add_argument("--disable-web-security")
+    opts.add_argument("--window-size=1366,768")
 
     # Hide automation flags
     opts.add_experimental_option("excludeSwitches", ["enable-automation"])
@@ -1056,7 +1091,8 @@ class AbyssPanel:
         self._set_status(f"Opening Chrome for {acc['email']}...", self.ACCENT)
 
         def run():
-            driver = make_driver(headless=False)
+            # Full driver - images/video/audio enabled for normal browsing
+            driver = make_driver_full()
             try:
                 driver.get(ALLKEY_URL)
                 time.sleep(2)
