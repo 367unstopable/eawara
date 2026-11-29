@@ -401,8 +401,10 @@ def create_account() -> None:
 
         log.info(f"[AUTH] JWT: {jwt_token[:50]}...")
 
-        # Save to accounts.json
+        # Save to accounts.json - only if JWT was successfully obtained
         accounts = load_accounts()
+        # Deduplicate: replace existing entry with same email
+        accounts = [a for a in accounts if a.get("email") != email]
         accounts.append({
             "email":    email,
             "password": mail_info["password"],
@@ -410,6 +412,7 @@ def create_account() -> None:
             "created":  time.strftime("%Y-%m-%d %H:%M:%S"),
         })
         save_accounts(accounts)
+        log.info(f"[SAVED] Account saved: {email}")
 
     finally:
         driver.quit()
@@ -577,20 +580,46 @@ def _abyss_get_existing_emails() -> set:
 def auto_sync_accounts() -> None:
     """
     Check accounts.json against Abyss server.
-    Only upload accounts not yet present. Runs silently (no exceptions raised).
+    Only upload accounts that:
+      - have a valid JWT
+      - are not already on the server
+    Deduplicates local file by email before syncing.
+    Runs silently (no exceptions raised).
     """
     local = load_accounts()
     if not local:
         return
 
-    existing = _abyss_get_existing_emails()
-    new_accs  = [a for a in local if a.get("email") not in existing]
+    # Step 1: deduplicate local accounts.json by email (keep last entry)
+    seen_emails: dict = {}
+    for acc in local:
+        email = acc.get("email", "")
+        if email:
+            seen_emails[email] = acc  # later entry overwrites earlier
+    deduped = list(seen_emails.values())
 
-    if not new_accs:
-        log.info("[SYNC] All accounts already synced to Abyss.")
+    if len(deduped) != len(local):
+        log.info(f"[SYNC] Deduped local file: {len(local)} -> {len(deduped)} accounts")
+        save_accounts(deduped)
+        local = deduped
+
+    # Step 2: only keep accounts with a valid JWT
+    valid = [a for a in local if a.get("jwt") and len(a.get("jwt", "")) > 20]
+    if len(valid) != len(local):
+        log.info(f"[SYNC] Skipping {len(local) - len(valid)} account(s) with no valid JWT")
+
+    if not valid:
         return
 
-    # Assign id if missing
+    # Step 3: check what's already on server
+    existing = _abyss_get_existing_emails()
+    new_accs  = [a for a in valid if a.get("email") not in existing]
+
+    if not new_accs:
+        log.info("[SYNC] All valid accounts already synced to Abyss.")
+        return
+
+    # Step 4: assign id if missing
     for i, acc in enumerate(local, 1):
         acc.setdefault("id", i)
     save_accounts(local)
