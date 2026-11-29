@@ -416,6 +416,10 @@ def create_account() -> None:
         save_accounts(accounts)
         log.info(f"[SAVED] Account saved: {email}")
 
+        # Auto check-in immediately after account creation
+        log.info(f"[CHECKIN] Auto check-in after account creation: {email}")
+        _do_checkin_on_driver(driver, jwt_token, email)
+
     finally:
         driver.quit()
         log.info("[DONE] Account creation finished\n")
@@ -424,6 +428,47 @@ def create_account() -> None:
 # ══════════════════════════════════════════════
 # Feature 2 - Daily Check-in (retry every 30s)
 # ══════════════════════════════════════════════
+
+def _do_checkin_on_driver(driver, jwt: str, email: str) -> None:
+    """
+    Run check-in on an already-open driver instance.
+    Injects JWT, refreshes, then executes check-in JS.
+    Retries up to 3 times on failure (no infinite loop - caller controls lifecycle).
+    """
+    try:
+        # Make sure JWT is in localStorage
+        driver.execute_script(INJECT_JWT_JS, jwt)
+        driver.refresh()
+        time.sleep(3)
+        dismiss_continue(driver)
+
+        for attempt in range(1, 4):
+            log.info(f"[CHECKIN] Attempt #{attempt} on existing driver for {email}")
+            try:
+                result = run_js(driver, CHECKIN_JS)
+                log.info(f"[CHECKIN] JS result: {result}")
+                if result and result.get("ok"):
+                    credit_after = run_js(driver, GET_CREDIT_JS)
+                    log.info(f"[CHECKIN] Success! Credit: {credit_after}")
+                    _update_credit(email, credit_after)
+                    return
+                msg = (result or {}).get("msg", "Unknown")
+                if any(k in msg.lower() for k in ["already", "today", "locked"]):
+                    log.info(f"[CHECKIN] {msg} - already claimed today")
+                    return
+                log.warning(f"[CHECKIN] {msg} - retrying in 30s...")
+            except Exception as e:
+                log.warning(f"[CHECKIN] Error: {e}")
+            if attempt < 3:
+                time.sleep(30)
+                try:
+                    driver.refresh()
+                    time.sleep(2)
+                    dismiss_continue(driver)
+                except Exception:
+                    pass
+    except Exception as e:
+        log.error(f"[CHECKIN] _do_checkin_on_driver failed: {e}")
 
 CHECKIN_JS = """
 return (async () => {
@@ -1024,10 +1069,27 @@ class AbyssPanel:
                 time.sleep(2)
                 dismiss_continue(driver)
                 self.root.after(0, lambda: self._set_status(
-                    f"Logged in: {acc['email']}", self.GREEN))
+                    f"Logged in: {acc['email']} (browser stays open)", self.GREEN))
+
+                # Keep the browser alive until the window is closed by the user
+                log.info(f"[LOGIN] Browser open for {acc['email']} - keeping alive until closed")
+                while True:
+                    try:
+                        # Check if browser window still exists
+                        _ = driver.window_handles
+                        time.sleep(5)
+                    except Exception:
+                        # Window was closed by user
+                        log.info(f"[LOGIN] Browser closed by user for {acc['email']}")
+                        break
+
             except Exception as e:
-                self.root.after(0, lambda: self._set_status(f"Error: {e}", self.RED))
-                driver.quit()
+                err = str(e)
+                self.root.after(0, lambda: self._set_status(f"Error: {err}", self.RED))
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
 
         threading.Thread(target=run, daemon=True).start()
 
