@@ -480,16 +480,22 @@ def _do_checkin_on_driver(driver, jwt: str, email: str) -> None:
         for attempt in range(1, 4):
             log.info(f"[CHECKIN] Attempt #{attempt} on existing driver for {email}")
             try:
-                result = run_js(driver, CHECKIN_JS)
+                driver.set_script_timeout(15)
+                result = driver.execute_async_script(CHECKIN_JS)
                 log.info(f"[CHECKIN] JS result: {result}")
                 if result and result.get("ok"):
-                    credit_after = run_js(driver, GET_CREDIT_JS)
-                    log.info(f"[CHECKIN] Success! Credit: {credit_after}")
+                    credit_after = get_credit(driver)
+                    bonus = result.get("bonus", "?")
+                    log.info(f"[CHECKIN] Success! +{bonus} credit. Total: {credit_after}")
                     _update_credit(email, credit_after)
                     return
                 msg = (result or {}).get("msg", "Unknown")
                 if any(k in msg.lower() for k in ["already", "today", "locked"]):
                     log.info(f"[CHECKIN] {msg} - already claimed today")
+                    # Đọc credit hiện tại và cập nhật dù đã checkin rồi
+                    current = get_credit(driver)
+                    if current is not None:
+                        _update_credit(email, current)
                     return
                 log.warning(f"[CHECKIN] {msg} - retrying in 30s...")
             except Exception as e:
@@ -506,50 +512,223 @@ def _do_checkin_on_driver(driver, jwt: str, email: str) -> None:
         log.error(f"[CHECKIN] _do_checkin_on_driver failed: {e}")
 
 CHECKIN_JS = """
-return (async () => {
-    const sleep = ms => new Promise(r => setTimeout(r, ms));
+var done = arguments[arguments.length - 1];
+(function() {
+    function findCreditBtn() {
+        return [...document.querySelectorAll("button")]
+            .find(b => b.querySelector('svg path[d^="M13 2L3 14"]'));
+    }
+    function findDailyBtn() {
+        return [...document.querySelectorAll("button")]
+            .find(b => /daily\\s*check.?in/i.test(b.innerText.trim()));
+    }
+    function findModal() {
+        var h2 = [...document.querySelectorAll("h2")]
+            .find(el => /daily\\s*check.?in/i.test(el.textContent.trim()));
+        if (!h2) return null;
+        return h2.closest("div[class*='max-w']") || h2.parentElement.parentElement;
+    }
+    function findClaimBtn(modal) {
+        var btns = [...modal.querySelectorAll("button")];
+        // A: bg-primary + "check in" text
+        var b = btns.find(function(b) {
+            return /check\\s*in/i.test(b.innerText) &&
+                   (b.className.indexOf('bg-primary') !== -1 ||
+                    b.querySelector("span[class*='bg-primary']"));
+        });
+        if (b) return b;
+        // B: "Check in +N"
+        b = btns.find(function(b) {
+            return /check\\s*in\\s*\\+\\s*\\d+/i.test(b.innerText);
+        });
+        if (b) return b;
+        // C: any enabled button with "+N"
+        b = btns.find(function(b) {
+            return !b.disabled && /\\+\\s*\\d+/.test(b.innerText);
+        });
+        return b || null;
+    }
 
-    const creditBtn = [...document.querySelectorAll("button")]
-        .find(b => b.querySelector('svg path[d^="M13 2L3 14"]'));
-    if (!creditBtn) return { ok: false, msg: "Credit button not found" };
+    // Step 1: click credit button
+    var creditBtn = findCreditBtn();
+    if (!creditBtn) { done({ ok: false, msg: "Credit button not found" }); return; }
     creditBtn.click();
-    await sleep(600);
 
-    const dailyBtn = [...document.querySelectorAll("button")]
-        .find(b => b.innerText.trim() === "Daily Check-in");
-    if (!dailyBtn) return { ok: false, msg: "Daily Check-in button not found" };
-    dailyBtn.click();
-    await sleep(1000);
+    setTimeout(function() {
+        // Step 2: click Daily Check-in
+        var dailyBtn = findDailyBtn();
+        if (!dailyBtn) { done({ ok: false, msg: "Daily Check-in button not found" }); return; }
+        dailyBtn.click();
 
-    const h2 = [...document.querySelectorAll("h2")]
-        .find(el => el.textContent.trim() === "Daily Check-in");
-    if (!h2) return { ok: false, msg: "Daily Check-in modal not open" };
+        setTimeout(function() {
+            // Step 3: find modal (retry up to 10 x 300ms)
+            var tries = 0;
+            function waitModal() {
+                var modal = findModal();
+                if (!modal) {
+                    if (++tries < 10) { setTimeout(waitModal, 300); return; }
+                    done({ ok: false, msg: "Daily Check-in modal not open" }); return;
+                }
 
-    const modal = h2.closest("div.relative.w-full.max-w-sm") || h2.parentElement.parentElement;
+                // Step 4: find claim button
+                var claimBtn = findClaimBtn(modal);
+                if (!claimBtn) {
+                    done({ ok: false, msg: "Claim button not found or already checked in today" }); return;
+                }
+                if (claimBtn.disabled) {
+                    done({ ok: false, msg: "Already checked in or button locked" }); return;
+                }
 
-    const claimBtn = [...modal.querySelectorAll("button")]
-        .find(b => /Check in\\s*\\+\\s*2/i.test(b.innerText));
+                var bonusMatch = claimBtn.innerText.match(/\\+\\s*(\\d+)/);
+                var bonus = bonusMatch ? parseInt(bonusMatch[1]) : 0;
 
-    if (!claimBtn)
-        return { ok: false, msg: "Claim button not found or already checked in today" };
-    if (claimBtn.disabled)
-        return { ok: false, msg: "Already checked in or button locked" };
-
-    claimBtn.click();
-    await sleep(1500);
-    return { ok: true, msg: "Check-in +2 OK | " + claimBtn.innerText.trim() };
+                claimBtn.click();
+                setTimeout(function() {
+                    done({ ok: true, bonus: bonus, msg: "Check-in +" + bonus + " OK | " + claimBtn.innerText.trim() });
+                }, 1500);
+            }
+            waitModal();
+        }, 800);
+    }, 600);
 })();
 """
 
 GET_CREDIT_JS = """
-const allBtns = [...document.querySelectorAll("button")];
-const btn = allBtns.find(b => {
-    const sp = b.querySelector('span.text-xs');
-    return sp && /^\\d+(\\.\\d+)?$/.test(sp.textContent.trim());
-});
-const txt = btn ? btn.querySelector('span.text-xs').textContent.trim() : null;
-const n   = txt ? Number(txt) : null;
-return (n !== null && Number.isFinite(n)) ? n : null;
+// Sync-only: read from DOM button that shows credit count
+(function() {
+    const allBtns = [...document.querySelectorAll("button")];
+    const btn = allBtns.find(b => {
+        const sp = b.querySelector('span.text-xs');
+        return sp && /^\\d+(\\.\\d+)?$/.test(sp.textContent.trim());
+    });
+    if (!btn) return null;
+    const txt = btn.querySelector('span.text-xs').textContent.trim();
+    const n = Number(txt);
+    return Number.isFinite(n) ? n : null;
+})();
+"""
+
+GET_CREDIT_API_JS = """
+var done = arguments[arguments.length - 1];
+(function() {
+    var token = localStorage.getItem('session_token');
+    if (!token) { done({error: 'no_token'}); return; }
+
+    // Primary endpoint (confirmed from network tab)
+    var endpoints = [
+        'https://api.allkey.ai/api/user/credits',
+        '/api/user/credits',
+        '/api/credits',
+        '/credits'
+    ];
+
+    var idx = 0;
+    var dbg = [];
+    function tryNext() {
+        if (idx >= endpoints.length) { done({error: 'all_failed', log: dbg}); return; }
+        var ep = endpoints[idx++];
+        fetch(ep, {
+            headers: { 'Authorization': 'Bearer ' + token,
+                       'Content-Type': 'application/json' }
+        }).then(function(r) {
+            var status = r.status;
+            if (!r.ok) { dbg.push(ep + ':' + status); tryNext(); return; }
+            return r.json().then(function(d) {
+                dbg.push(ep + ':' + status + ':OK');
+                if (!d) { tryNext(); return; }
+                var c = undefined;
+                if (d.data !== undefined && d.data !== null) {
+                    c = d.data.credits !== undefined ? d.data.credits
+                      : d.data.credit  !== undefined ? d.data.credit
+                      : d.data.balance !== undefined ? d.data.balance
+                      : d.data.point   !== undefined ? d.data.point
+                      : undefined;
+                }
+                if (c === undefined) {
+                    c = d.credits !== undefined ? d.credits
+                      : d.credit  !== undefined ? d.credit
+                      : d.balance !== undefined ? d.balance
+                      : d.point   !== undefined ? d.point
+                      : undefined;
+                }
+                if (c !== undefined && c !== null && isFinite(Number(c))) {
+                    done({value: Number(c), ep: ep, log: dbg});
+                } else {
+                    dbg.push('parse_fail:' + JSON.stringify(d).slice(0,60));
+                    tryNext();
+                }
+            });
+        }).catch(function(e) { dbg.push(ep + ':catch:' + String(e).slice(0,40)); tryNext(); });
+    }
+    tryNext();
+})();
+"""
+
+GET_EMAIL_API_JS = """
+var done = arguments[arguments.length - 1];
+(function() {
+    var token = localStorage.getItem('session_token');
+    if (!token) { done(null); return; }
+    var endpoints = ['/api/user', '/api/me', '/api/auth/user',
+                     '/api/profile', '/api/account'];
+    var idx = 0;
+    function tryNext() {
+        if (idx >= endpoints.length) { done(null); return; }
+        var ep = endpoints[idx++];
+        fetch(ep, {
+            headers: { 'Authorization': 'Bearer ' + token,
+                       'Content-Type': 'application/json' }
+        }).then(function(r) {
+            if (!r.ok) { tryNext(); return; }
+            return r.json();
+        }).then(function(d) {
+            if (!d) { tryNext(); return; }
+            var email = d.email
+                     || (d.user && d.user.email)
+                     || (d.data && d.data.email)
+                     || (d.profile && d.profile.email)
+                     || (d.account && d.account.email)
+                     || null;
+            if (email && email.indexOf('@') !== -1) { done(email); }
+            else { tryNext(); }
+        }).catch(function() { tryNext(); });
+    }
+    tryNext();
+})();
+"""
+
+GET_EMAIL_JS = r"""
+// 1. Redux / React store via __NEXT_DATA__
+try {
+    const nd = window.__NEXT_DATA__;
+    if (nd) {
+        const s = JSON.stringify(nd);
+        const m = s.match(/"email"\s*:\s*"([^"@]+@[^"]+)"/);
+        if (m) return m[1];
+    }
+} catch(e) {}
+
+// 2. localStorage keys that might hold user object
+const lsKeys = Object.keys(localStorage);
+for (const k of lsKeys) {
+    try {
+        const val = localStorage.getItem(k);
+        if (!val || val.length > 5000) continue;
+        const obj = JSON.parse(val);
+        const email = obj?.email || obj?.user?.email || obj?.data?.email
+                   || obj?.profile?.email || obj?.account?.email;
+        if (email && email.includes("@")) return email;
+    } catch(e) {}
+}
+
+// 3. Scan visible DOM for email-like text near avatar / profile
+const all = [...document.querySelectorAll("span, p, div, a")];
+for (const el of all) {
+    const t = (el.textContent || "").trim();
+    if (/^[^\s@]{1,60}@[^\s@]{2,60}\.[^\s.]{2,10}$/.test(t)) return t;
+}
+
+return null;
 """
 
 INJECT_JWT_JS = """
@@ -557,6 +736,46 @@ const t = arguments[0];
 if (t && t.trim()) { localStorage.setItem('session_token', t.trim()); return true; }
 return false;
 """
+
+
+def get_credit(driver) -> int | None:
+    """
+    Lấy credit:
+      1. Thử gọi /credits API qua execute_async_script (callback pattern)
+      2. Fallback: đọc DOM button, retry 5 lần
+    """
+    # Method 1: API call
+    try:
+        driver.set_script_timeout(12)
+        result = driver.execute_async_script(GET_CREDIT_API_JS)
+        if isinstance(result, dict):
+            if "value" in result:
+                val = int(float(result["value"]))
+                log.info(f"[CREDIT] API ok via {result.get('ep','')} → {val}  |  {result.get('log','')}")
+                return val
+            else:
+                log.warning(f"[CREDIT] API failed: {result.get('error','')}  |  {result.get('log','')}")
+        elif result is not None:
+            val = int(float(result))
+            log.info(f"[CREDIT] Got from API: {val}")
+            return val
+    except Exception as e:
+        log.warning(f"[CREDIT] API method failed: {e}")
+
+    # Method 2: DOM scan với retry
+    for attempt in range(5):
+        try:
+            result = driver.execute_script(GET_CREDIT_JS)
+            if result is not None:
+                val = int(float(result))
+                log.info(f"[CREDIT] Got from DOM (attempt {attempt+1}): {val}")
+                return val
+        except Exception:
+            pass
+        time.sleep(0.8)
+
+    log.warning("[CREDIT] Could not read credit from API or DOM")
+    return None
 
 
 def daily_checkin_loop(jwt: str, email: str, interval: int = 30) -> None:
@@ -575,7 +794,7 @@ def daily_checkin_loop(jwt: str, email: str, interval: int = 30) -> None:
         time.sleep(3)
         dismiss_continue(driver)
 
-        credit_before = run_js(driver, GET_CREDIT_JS)
+        credit_before = get_credit(driver)
         log.info(f"[CHECKIN] Current credit: {credit_before}")
 
         attempt = 0
@@ -583,19 +802,23 @@ def daily_checkin_loop(jwt: str, email: str, interval: int = 30) -> None:
             attempt += 1
             log.info(f"[CHECKIN] Attempt #{attempt}...")
             try:
-                result = run_js(driver, CHECKIN_JS)
+                driver.set_script_timeout(15)
+                result = driver.execute_async_script(CHECKIN_JS)
                 log.info(f"[CHECKIN] JS result: {result}")
 
                 if result and result.get("ok"):
                     time.sleep(2)
-                    credit_after = run_js(driver, GET_CREDIT_JS)
-                    log.info(f"[CHECKIN] Success! Credit: {credit_before} -> {credit_after}")
+                    credit_after = get_credit(driver)
+                    bonus = result.get("bonus", "?")
+                    log.info(f"[CHECKIN] Success! +{bonus} credit. {credit_before} -> {credit_after}")
                     _update_credit(email, credit_after)
                     break
 
                 msg = (result or {}).get("msg", "Unknown error")
                 if any(k in msg.lower() for k in ["already", "today", "locked"]):
                     log.info(f"[CHECKIN] {msg} - stopping retry")
+                    # Vẫn cập nhật credit hiện tại dù đã checkin rồi
+                    _update_credit(email, credit_before)
                     break
 
                 log.warning(f"[CHECKIN] {msg} - retrying in {interval}s...")
@@ -778,8 +1001,54 @@ def _push_updated_account(email: str) -> None:
 
 
 # ══════════════════════════════════════════════
-# GUI Panel - AbyssPanel (tkinter)
+# Fetch / Push JWT via Stacloud API
 # ══════════════════════════════════════════════
+
+def fetch_jwt_from_stacloud(email: str) -> str | None:
+    """
+    Lấy JWT của một account từ Stacloud server.
+    Trả về JWT string hoặc None nếu không tìm thấy / lỗi.
+    """
+    try:
+        r = requests.get(
+            f"{ABYSS_BASE}/api/accounts/{email}/jwt",
+            headers={"X-API-Key": ABYSS_API_KEY},
+            timeout=10,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            jwt  = data.get("jwt", "")
+            if jwt and len(jwt) > 20:
+                log.info(f"[STACLOUD] JWT fetched for {email}: {jwt[:30]}...")
+                return jwt
+        elif r.status_code == 404:
+            log.info(f"[STACLOUD] No JWT stored on server for {email}")
+        else:
+            log.warning(f"[STACLOUD] Fetch JWT HTTP {r.status_code}: {r.text[:100]}")
+    except Exception as e:
+        log.warning(f"[STACLOUD] fetch_jwt_from_stacloud error: {e}")
+    return None
+
+
+def push_jwt_to_stacloud(email: str, jwt: str) -> bool:
+    """
+    Cập nhật JWT của account trên Stacloud server.
+    Trả về True nếu thành công.
+    """
+    try:
+        r = requests.put(
+            f"{ABYSS_BASE}/api/accounts/{email}/jwt",
+            headers={"X-API-Key": ABYSS_API_KEY, "Content-Type": "application/json"},
+            json={"jwt": jwt},
+            timeout=10,
+        )
+        if r.status_code == 200:
+            log.info(f"[STACLOUD] JWT pushed for {email}")
+            return True
+        log.warning(f"[STACLOUD] Push JWT HTTP {r.status_code}: {r.text[:100]}")
+    except Exception as e:
+        log.warning(f"[STACLOUD] push_jwt_to_stacloud error: {e}")
+    return False
 
 class AbyssPanel:
 
@@ -935,8 +1204,10 @@ class AbyssPanel:
         btn_bar = tk.Frame(self.root, bg=self.BG)
         btn_bar.pack(fill="x", side="bottom", padx=16, pady=12)
 
+        self._make_btn(btn_bar, "Add JWT",
+                       "#b45309", self._btn_add_jwt).pack(side="left", padx=(0, 8))
         self._make_btn(btn_bar, "Login",
-                       self.BTN2_BG, self._btn_login).pack(side="left", padx=(0, 8))
+                       self.BTN2_BG, self._btn_login).pack(side="left", padx=8)
         self._make_btn(btn_bar, "Claim Credit",
                        self.BTN_BG, self._btn_checkin).pack(side="left", padx=8)
         self._make_btn(btn_bar, "Set Default",
@@ -1153,6 +1424,166 @@ class AbyssPanel:
             len(self.accounts),
             sum(a.get("last_credit", 0) or 0 for a in self.accounts)
         )
+
+    def _btn_add_jwt(self):
+        """
+        Dialog chỉ có 1 field JWT.
+        Nhấn Confirm -> browser inject JWT -> tự lấy email từ site -> checkin -> lưu.
+        """
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Add / Update JWT")
+        dlg.configure(bg=self.BG)
+        dlg.resizable(False, False)
+        dlg.grab_set()
+
+        pad = dict(padx=18, pady=10)
+
+        tk.Label(dlg, text="JWT Token:", bg=self.BG, fg=self.FG,
+                 font=self.FONT).grid(row=0, column=0, sticky="e", **pad)
+        entry_jwt = tk.Entry(dlg, width=52, bg=self.BG2, fg=self.FG,
+                             insertbackground=self.FG, font=self.FONT_MONO,
+                             relief="flat", highlightthickness=1,
+                             highlightbackground=self.BORDER)
+        entry_jwt.grid(row=0, column=1, sticky="ew", padx=(0, 18), pady=10)
+
+        lbl_hint = tk.Label(dlg,
+                            text="Paste JWT -> Confirm -> bot tự login và lấy email từ site",
+                            bg=self.BG, fg=self.FG_DIM, font=self.FONT_S)
+        lbl_hint.grid(row=1, column=0, columnspan=2, pady=(0, 4))
+
+        btn_frame = tk.Frame(dlg, bg=self.BG)
+        btn_frame.grid(row=2, column=0, columnspan=2, pady=(4, 14))
+
+        def on_confirm():
+            jwt = entry_jwt.get().strip()
+            if not jwt:
+                messagebox.showwarning("Missing Input", "Vui lòng paste JWT token.", parent=dlg)
+                return
+            if len(jwt) < 20:
+                messagebox.showwarning("Invalid JWT", "JWT quá ngắn, kiểm tra lại.", parent=dlg)
+                return
+            dlg.destroy()
+            self._set_status("Đang mở browser để xác thực JWT...", self.YELLOW)
+            threading.Thread(target=self._process_add_jwt, args=(None, jwt), daemon=True).start()
+
+        self._make_btn(btn_frame, "Confirm", self.BTN_BG, on_confirm).pack(side="left", padx=8)
+        self._make_btn(btn_frame, "Cancel",  self.BG3,   dlg.destroy,
+                       fg=self.FG_DIM).pack(side="left", padx=8)
+
+        entry_jwt.focus_set()
+
+    def _process_add_jwt(self, email_hint, jwt: str) -> None:
+        """
+        1. Mở browser, inject JWT, reload
+        2. Lấy email từ site (GET_EMAIL_API_JS callback + DOM fallback)
+        3. Lấy credit
+        4. Checkin
+        5. Lưu accounts.json
+        6. Sync Stacloud + reload panel
+        """
+        driver = make_driver(headless=False)
+        try:
+            driver.get(ALLKEY_URL)
+            time.sleep(2)
+            dismiss_continue(driver)
+
+            log.info("[ADD-JWT] Injecting JWT...")
+            ok = driver.execute_script(INJECT_JWT_JS, jwt)
+            if not ok:
+                self.root.after(0, lambda: self._set_status("JWT rỗng hoặc không hợp lệ.", self.RED))
+                return
+
+            driver.refresh()
+            time.sleep(3)
+            dismiss_continue(driver)
+
+            # Xác thực
+            stored = run_js(driver, "return localStorage.getItem('session_token');")
+            if not stored or len(stored) < 20:
+                self.root.after(0, lambda: self._set_status(
+                    "JWT không được site chấp nhận.", self.RED))
+                return
+
+            self.root.after(0, lambda: self._set_status(
+                "JWT OK – đang lấy email...", self.YELLOW))
+
+            # ── Lấy email: callback API ───────────────────────────────────
+            email = None
+            try:
+                driver.set_script_timeout(12)
+                result = driver.execute_async_script(GET_EMAIL_API_JS)
+                if result and "@" in str(result):
+                    email = str(result).strip()
+                    log.info(f"[ADD-JWT] Email từ API: {email}")
+            except Exception as e:
+                log.warning(f"[ADD-JWT] API email error: {e}")
+
+            # ── Fallback: scan localStorage + DOM ────────────────────────
+            if not email:
+                try:
+                    result = run_js(driver, GET_EMAIL_JS)
+                    if result and "@" in str(result):
+                        email = str(result).strip()
+                        log.info(f"[ADD-JWT] Email từ DOM: {email}")
+                except Exception as e:
+                    log.warning(f"[ADD-JWT] DOM email error: {e}")
+
+            if not email or "@" not in str(email):
+                log.error("[ADD-JWT] Không lấy được email")
+                self.root.after(0, lambda: self._set_status(
+                    "Không lấy được email từ site. JWT có thể hết hạn.", self.RED))
+                return
+
+            self.root.after(0, lambda e=email: self._set_status(
+                f"Email: {e} – đang lấy credit...", self.YELLOW))
+
+            # Lấy credit
+            credit = get_credit(driver)
+            log.info(f"[ADD-JWT] Credit: {credit}")
+
+            # Lưu / cập nhật accounts.json
+            accounts = load_accounts()
+            existing = next((a for a in accounts if a.get("email") == email), None)
+            now_str  = time.strftime("%Y-%m-%d %H:%M:%S")
+            if existing:
+                existing["jwt"]         = jwt
+                existing["last_credit"] = credit
+                log.info(f"[ADD-JWT] Cập nhật JWT cho: {email}")
+            else:
+                accounts.append({
+                    "email":       email,
+                    "password":    "",
+                    "jwt":         jwt,
+                    "created":     now_str,
+                    "last_credit": credit,
+                })
+                log.info(f"[ADD-JWT] Thêm account mới: {email}")
+            save_accounts(accounts)
+            log.info(f"[ADD-JWT] Đã lưu accounts.json")
+
+            # Checkin ngay
+            self.root.after(0, lambda e=email: self._set_status(
+                f"Đang check-in cho {e}...", self.YELLOW))
+            _do_checkin_on_driver(driver, jwt, email)
+
+            # Sync Stacloud (push JWT + full account)
+            push_jwt_to_stacloud(email, jwt)          # sync, chờ xong
+            _push_updated_account(email)               # sync, chờ xong
+            threading.Thread(target=auto_sync_accounts, daemon=True).start()
+
+            self.root.after(0, lambda e=email: self._set_status(
+                f"Hoàn tất: {e} đã lưu + check-in", self.GREEN))
+            self.root.after(500, self._reload)
+
+        except Exception as e:
+            err = str(e)
+            log.error(f"[ADD-JWT] Lỗi: {err}")
+            self.root.after(0, lambda: self._set_status(f"Lỗi: {err}", self.RED))
+        finally:
+            try:
+                driver.quit()
+            except Exception:
+                pass
 
     def _set_status(self, msg: str, color: str = None):
         self.lbl_status.config(text=f"  {msg}", fg=color or self.FG_DIM)
