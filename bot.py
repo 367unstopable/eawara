@@ -575,8 +575,78 @@ def _abyss_get_existing_emails() -> set:
         return set()
 
 
+def _fetch_all_jwts_from_server() -> list:
+    """Kéo toàn bộ accounts + JWT từ server về, lưu vào accounts.json local."""
+    try:
+        # Lấy danh sách email từ dashboard
+        r = requests.get(
+            f"{ABYSS_BASE}/api/dashboard/accounts",
+            headers={"X-API-Key": ABYSS_API_KEY},
+            params={"page_size": 500},
+            timeout=10,
+        )
+        r.raise_for_status()
+        server_accounts = r.json().get("accounts", [])
+    except Exception as e:
+        log.warning(f"[PULL] Không lấy được danh sách server: {e}")
+        return []
+
+    pulled = []
+    for sa in server_accounts:
+        email = sa.get("email", "")
+        if not email:
+            continue
+        try:
+            r2 = requests.get(
+                f"{ABYSS_BASE}/api/accounts/{requests.utils.quote(email, safe='')}/jwt",
+                headers={"X-API-Key": ABYSS_API_KEY},
+                timeout=10,
+            )
+            if r2.status_code == 200:
+                jwt = r2.json().get("jwt", "")
+                if jwt and len(jwt) > 20:
+                    pulled.append({
+                        "email":        email,
+                        "password":     "",
+                        "jwt":          jwt,
+                        "created":      sa.get("created", ""),
+                        "last_credit":  sa.get("last_credit"),
+                        "last_checkin": sa.get("last_checkin"),
+                    })
+        except Exception as e:
+            log.warning(f"[PULL] JWT cho {email}: {e}")
+
+    if pulled:
+        # Merge vào local — không xóa account local có thêm thông tin
+        local = load_accounts()
+        local_map = {a.get("email", ""): a for a in local}
+        for pa in pulled:
+            if pa["email"] not in local_map:
+                local_map[pa["email"]] = pa
+            else:
+                # Cập nhật JWT nếu local không có hoặc rỗng
+                if not local_map[pa["email"]].get("jwt") or \
+                   len(local_map[pa["email"]].get("jwt", "")) < 21:
+                    local_map[pa["email"]]["jwt"] = pa["jwt"]
+        save_accounts(list(local_map.values()))
+        log.info(f"[PULL] Đã kéo {len(pulled)} JWT từ server về local")
+    return pulled
+
+
 def auto_sync_accounts() -> None:
     local = load_accounts()
+
+    # Nếu không có JWT local nào → kéo từ server về trước
+    has_local_jwt = any(a.get("jwt") and len(a.get("jwt", "")) > 20 for a in local)
+    if not has_local_jwt:
+        log.info("[SYNC] Không có JWT local — kéo từ server...")
+        pulled = _fetch_all_jwts_from_server()
+        if pulled:
+            log.info(f"[SYNC] Kéo về {len(pulled)} account(s) từ server")
+        else:
+            log.info("[SYNC] Server không có account nào để kéo")
+        return
+
     if not local:
         return
 
@@ -942,16 +1012,60 @@ class AbyssPanel:
             if len(vals) >= 3:
                 self.selected_email = vals[2]
 
+    def _fetch_jwt_from_server(self, email: str) -> dict | None:
+        """Lấy JWT từ Abyss server rồi lưu vào accounts.json local."""
+        try:
+            r = requests.get(
+                f"{ABYSS_BASE}/api/accounts/{requests.utils.quote(email, safe='')}/jwt",
+                headers={"X-API-Key": ABYSS_API_KEY},
+                timeout=10,
+            )
+            if r.status_code == 200:
+                data = r.json()
+                jwt  = data.get("jwt", "")
+                if jwt and len(jwt) > 20:
+                    log.info(f"[JWT] Lấy JWT từ server cho {email}")
+                    # Lưu vào local để lần sau không cần fetch lại
+                    accounts = load_accounts()
+                    existing = next((a for a in accounts if a.get("email") == email), None)
+                    if existing:
+                        existing["jwt"] = jwt
+                    else:
+                        accounts.append({
+                            "email":    email,
+                            "password": "",
+                            "jwt":      jwt,
+                            "created":  time.strftime("%Y-%m-%d %H:%M:%S"),
+                        })
+                    save_accounts(accounts)
+                    return {"email": email, "jwt": jwt}
+            log.warning(f"[JWT] Server trả HTTP {r.status_code} cho {email}")
+        except Exception as e:
+            log.warning(f"[JWT] Không lấy được JWT từ server: {e}")
+        return None
+
     def _get_local_acc(self) -> dict | None:
         if not self.selected_email:
             messagebox.showwarning("No Selection", "Please select an account first.")
             return None
         local = load_accounts()
         acc   = next((a for a in local if a.get("email") == self.selected_email), None)
-        if not acc:
-            messagebox.showerror("Not Found",
-                f"No JWT found for:\n{self.selected_email}\n\nAdd JWT first.")
-            return None
+
+        # Nếu không có local hoặc JWT rỗng → thử lấy từ server
+        if not acc or not acc.get("jwt") or len(acc.get("jwt", "")) < 21:
+            log.info(f"[JWT] Không có JWT local cho {self.selected_email}, thử lấy từ server...")
+            server_acc = self._fetch_jwt_from_server(self.selected_email)
+            if server_acc:
+                # Reload lại từ file sau khi đã lưu
+                local = load_accounts()
+                acc   = next((a for a in local if a.get("email") == self.selected_email), server_acc)
+            else:
+                messagebox.showerror(
+                    "JWT Not Found",
+                    f"Không tìm được JWT cho:\n{self.selected_email}\n\n"
+                    "Dùng 'Add JWT' để thêm hoặc kiểm tra kết nối server."
+                )
+                return None
         return acc
 
     # ── Actions ───────────────────────────────
@@ -1173,6 +1287,12 @@ class AbyssPanel:
                         fg=self.YELLOW))
 
                     local = load_accounts()
+                    # Nếu không có account local nào có JWT → tải từ server
+                    if not any(a.get("jwt") and len(a.get("jwt","")) > 20 for a in local):
+                        log.info("[AUTO] Không có JWT local, thử đồng bộ từ server...")
+                        threading.Thread(target=auto_sync_accounts, daemon=True).start()
+                        time.sleep(3)
+                        local = load_accounts()
                     valid = [a for a in local if a.get("jwt") and len(a.get("jwt","")) > 20]
 
                     for acc in valid:
