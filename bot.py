@@ -1,8 +1,9 @@
-﻿"""
+"""
 AllKey.ai Bot - Python 3.12
 Features:
   1. Create Account  - generate temp mail (mail.tm) -> register allkey.ai -> save JWT
   2. Panel           - GUI dashboard via Abyss API server
+  3. Telegram Bot    - nhận ảnh+prompt hoặc text → tạo ảnh allkey.ai → gửi lại
 
 Check-in dùng API trực tiếp (không cần Selenium).
 Selenium chỉ dùng cho: tạo account + nút Login thủ công trong panel.
@@ -17,6 +18,9 @@ import re
 import string
 import logging
 import threading
+import asyncio
+import tempfile
+import os
 import tkinter as tk
 from tkinter import ttk, messagebox
 from datetime import datetime, timezone
@@ -62,6 +66,11 @@ logging.basicConfig(
     ],
 )
 log = logging.getLogger("AllKeyBot")
+
+# Tắt log "HTTP/1.1 200 OK" spam từ httpx (dùng bởi python-telegram-bot)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("hpack").setLevel(logging.WARNING)
 
 
 # ══════════════════════════════════════════════
@@ -564,9 +573,8 @@ def create_account() -> None:
 def _abyss_get_existing_emails() -> set:
     try:
         r = requests.get(
-            f"{ABYSS_BASE}/api/dashboard/accounts",
-            headers={"X-API-Key": ABYSS_API_KEY},
-            params={"page_size": 500},
+            f"{ABYSS_BASE}/api/export/jwts",
+            params={"key": ABYSS_API_KEY, "min_credit": 0},
             timeout=10,
         )
         r.raise_for_status()
@@ -576,14 +584,12 @@ def _abyss_get_existing_emails() -> set:
 
 
 def _fetch_all_jwts_from_server() -> list:
-    """Kéo toàn bộ accounts + JWT từ server về, lưu vào accounts.json local."""
+    """Kéo toàn bộ accounts + JWT từ server về accounts.json local — 1 request duy nhất."""
     try:
-        # Lấy danh sách email từ dashboard
         r = requests.get(
-            f"{ABYSS_BASE}/api/dashboard/accounts",
-            headers={"X-API-Key": ABYSS_API_KEY},
-            params={"page_size": 500},
-            timeout=10,
+            f"{ABYSS_BASE}/api/export/jwts",
+            params={"key": ABYSS_API_KEY, "min_credit": 0},
+            timeout=15,
         )
         r.raise_for_status()
         server_accounts = r.json().get("accounts", [])
@@ -593,43 +599,32 @@ def _fetch_all_jwts_from_server() -> list:
 
     pulled = []
     for sa in server_accounts:
-        email = sa.get("email", "")
-        if not email:
+        email = (sa.get("email") or "").strip()
+        jwt   = (sa.get("jwt")   or "").strip()
+        if not email or len(jwt) < 21:
             continue
-        try:
-            r2 = requests.get(
-                f"{ABYSS_BASE}/api/accounts/{requests.utils.quote(email, safe='')}/jwt",
-                headers={"X-API-Key": ABYSS_API_KEY},
-                timeout=10,
-            )
-            if r2.status_code == 200:
-                jwt = r2.json().get("jwt", "")
-                if jwt and len(jwt) > 20:
-                    pulled.append({
-                        "email":        email,
-                        "password":     "",
-                        "jwt":          jwt,
-                        "created":      sa.get("created", ""),
-                        "last_credit":  sa.get("last_credit"),
-                        "last_checkin": sa.get("last_checkin"),
-                    })
-        except Exception as e:
-            log.warning(f"[PULL] JWT cho {email}: {e}")
+        pulled.append({
+            "email":       email,
+            "password":    "",
+            "jwt":         jwt,
+            "created":     "",
+            "last_credit": sa.get("credit"),
+        })
 
     if pulled:
-        # Merge vào local — không xóa account local có thêm thông tin
-        local = load_accounts()
+        local     = load_accounts()
         local_map = {a.get("email", ""): a for a in local}
         for pa in pulled:
             if pa["email"] not in local_map:
                 local_map[pa["email"]] = pa
             else:
-                # Cập nhật JWT nếu local không có hoặc rỗng
                 if not local_map[pa["email"]].get("jwt") or \
-                   len(local_map[pa["email"]].get("jwt", "")) < 21:
+                        len(local_map[pa["email"]].get("jwt", "")) < 21:
                     local_map[pa["email"]]["jwt"] = pa["jwt"]
+                if pa.get("last_credit") is not None:
+                    local_map[pa["email"]]["last_credit"] = pa["last_credit"]
         save_accounts(list(local_map.values()))
-        log.info(f"[PULL] Đã kéo {len(pulled)} JWT từ server về local")
+        log.info(f"[PULL] Kéo về {len(pulled)} JWT từ server")
     return pulled
 
 
@@ -1337,6 +1332,600 @@ BANNER = """
 +----------------------------------------------+
 |  1. Create Account                           |
 |  2. Daily Check-in  (API, no browser)        |
+|  3. Telegram Bot (tạo ảnh)                   |
+|  0. Panel  (Abyss Dashboard)                 |
++----------------------------------------------+
+"""
+
+
+# ══════════════════════════════════════════════
+# Telegram Bot - tạo ảnh qua allkey.ai
+# ══════════════════════════════════════════════
+
+TELEGRAM_TOKEN   = "8829237678:AAFQH9bItnDBE5gzUz2zqspD0TycTjGYFLY"
+TG_MODEL_T2I     = "hunyuan_t2i_30"   # text-to-image ưu tiên
+TG_MODEL_I2I     = "hunyuan_i2i_30"   # image-to-image ưu tiên
+TG_MIN_CREDIT    = 2                   # chỉ dùng acc có credit >= giá trị này
+TG_IMAGE_DIR     = Path("generated_images")
+
+ALLKEY_API_HEADERS = {
+    "Content-Type": "application/json",
+    "Accept":       "application/json",
+    "Origin":       "https://allkey.ai",
+    "Referer":      "https://allkey.ai/create",
+    "User-Agent":   (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+}
+
+
+# ── Chọn account đủ điều kiện ─────────────────
+
+# Cache accounts sau mỗi lần refresh — dùng lại thay vì gọi cloud mỗi request
+_tg_account_cache: list = []
+_tg_cache_lock             = threading.Lock()
+_tg_last_refresh: float    = 0.0
+_TG_CACHE_TTL              = 300   # giây, refresh lại sau 5 phút
+
+def _tg_refresh_accounts_bg() -> None:
+    """Chạy trong thread riêng — không bao giờ block handler."""
+    global _tg_account_cache, _tg_last_refresh
+    log.info("[TG] Sync accounts tu cloud...")
+    try:
+        r = requests.get(
+            f"{ABYSS_BASE}/api/export/jwts",
+            params={"key": ABYSS_API_KEY, "min_credit": 0},
+            timeout=15,
+        )
+        r.raise_for_status()
+        server_accounts = r.json().get("accounts", [])
+    except Exception as e:
+        log.warning(f"[TG] Cloud sync that bai: {e}")
+        # Dùng lại local nếu có
+        _build_cache_from_local()
+        return
+
+    local     = load_accounts()
+    local_map = {a.get("email", ""): a for a in local}
+    updated   = 0
+
+    for sa in server_accounts:
+        email = (sa.get("email") or "").strip()
+        jwt   = (sa.get("jwt")   or "").strip()
+        if not email or len(jwt) < 21:
+            continue
+        cr = sa.get("credit")
+        if email not in local_map:
+            local_map[email] = {"email": email, "password": "", "jwt": jwt,
+                                "created": "", "last_credit": cr}
+            updated += 1
+        else:
+            changed = False
+            if not local_map[email].get("jwt") or len(local_map[email].get("jwt","")) < 21:
+                local_map[email]["jwt"] = jwt
+                changed = True
+            if cr is not None:
+                local_map[email]["last_credit"] = cr
+                changed = True
+            if changed:
+                updated += 1
+
+    if updated:
+        save_accounts(list(local_map.values()))
+
+    _build_cache_from_local()
+    log.info(f"[TG] Cache: {len(_tg_account_cache)} account(s), updated={updated}")
+
+
+def _build_cache_from_local() -> None:
+    global _tg_account_cache, _tg_last_refresh
+    accs = [a for a in load_accounts()
+            if a.get("jwt") and len(a.get("jwt","")) > 20]
+    with _tg_cache_lock:
+        _tg_account_cache = accs
+        _tg_last_refresh  = time.time()
+
+
+def _tg_ensure_cache() -> None:
+    """Kick off background refresh nếu cache hết hạn — không block."""
+    if time.time() - _tg_last_refresh > _TG_CACHE_TTL:
+        threading.Thread(target=_tg_refresh_accounts_bg, daemon=True).start()
+
+
+# Alias để run_app gọi
+_tg_refresh_accounts = _tg_refresh_accounts_bg
+
+
+def tg_pick_account() -> dict | None:
+    """
+    Chọn account từ cache (không block), check credit song song bằng ThreadPool.
+    Lọc credit >= TG_MIN_CREDIT, chọn thấp nhất.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    _tg_ensure_cache()   # kick refresh nếu cần — non-blocking
+
+    with _tg_cache_lock:
+        candidates = list(_tg_account_cache)
+
+    if not candidates:
+        # Fallback: build từ local ngay
+        _build_cache_from_local()
+        with _tg_cache_lock:
+            candidates = list(_tg_account_cache)
+
+    if not candidates:
+        return None
+
+    # Check credit song song — tối đa 10 thread cùng lúc
+    def _check(acc):
+        jwt = acc.get("jwt","")
+        cr  = api_get_credits(jwt)
+        if cr is None:
+            cr = acc.get("last_credit")   # fallback cache
+        return cr, acc
+
+    eligible = []
+    with ThreadPoolExecutor(max_workers=min(10, len(candidates))) as ex:
+        futures = {ex.submit(_check, acc): acc for acc in candidates}
+        for fut in as_completed(futures):
+            try:
+                cr, acc = fut.result(timeout=12)
+                if cr is not None and cr >= TG_MIN_CREDIT:
+                    eligible.append((cr, acc))
+                    # Cập nhật cache credit
+                    acc["last_credit"] = cr
+            except Exception:
+                pass
+
+    # Lưu credit đã fetch vào file (background)
+    if eligible:
+        def _save():
+            try:
+                local = load_accounts()
+                lmap  = {a.get("email",""): a for a in local}
+                for _, acc in eligible:
+                    e = acc.get("email","")
+                    if e and e in lmap:
+                        lmap[e]["last_credit"] = acc.get("last_credit")
+                save_accounts(list(lmap.values()))
+            except Exception:
+                pass
+        threading.Thread(target=_save, daemon=True).start()
+
+    if not eligible:
+        return None
+
+    eligible.sort(key=lambda x: x[0])
+    chosen_cr, chosen_acc = eligible[0]
+    log.info(f"[TG] Chon {chosen_acc.get('email')} ({chosen_cr} credit)")
+    return chosen_acc
+
+
+# ── Allkey generate helpers (sync, chay trong executor) ──
+# Viết lại theo allkey_client.py đã kiểm chứng end-to-end:
+#   - pageSize (camelCase) thay vì page_size
+#   - taskId thay vì uuid
+#   - status == "success" (không phải "completed")
+#   - upload multipart tự build (không dùng requests)
+#   - retry 403/429 với backoff
+
+import urllib.error   as _ue
+import urllib.parse   as _up
+import urllib.request as _ur
+
+_AK_POLL_INTERVAL = 8     # giây/lần — KHÔNG giảm dưới 5
+_AK_POLL_TIMEOUT  = 900   # 15 phút
+
+
+def _ak_headers(jwt):
+    return {**ALLKEY_API_HEADERS, "Authorization": f"Bearer {jwt}"}
+
+
+def _ak_request(jwt, method, path, payload=None, timeout=60, _retry=0):
+    url  = path if path.startswith("http") else f"https://api.allkey.ai/api{path}"
+    hdrs = _ak_headers(jwt)
+    body = None
+    if payload is not None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = _ur.Request(url, data=body, headers=hdrs, method=method)
+    try:
+        with _ur.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            return resp.status, json.loads(raw)
+    except _ue.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        if e.code in (403, 429) and _retry < 4:
+            wait = 5 * (2 ** _retry)
+            log.warning(f"[TG] HTTP {e.code} — cho {wait}s roi thu lai")
+            time.sleep(wait)
+            return _ak_request(jwt, method, path, payload, timeout, _retry + 1)
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, {"raw": raw}
+    except _ue.URLError as e:
+        raise RuntimeError(f"Loi mang: {e.reason}")
+
+
+def _ak_data(status, resp):
+    if status != 200:
+        raise RuntimeError(f"HTTP {status}: {str(resp)[:300]}")
+    if isinstance(resp, dict) and resp.get("code") not in (200, None):
+        raise RuntimeError(f"API code {resp.get('code')}: {resp.get('message')}")
+    return resp.get("data") if isinstance(resp, dict) else resp
+
+
+def _ak_submit(jwt, model_id, params):
+    status, resp = _ak_request(jwt, "POST", "/generate",
+                               {"modelId": model_id, "params": params}, timeout=90)
+    return _ak_data(status, resp)
+
+
+def _ak_tasks_page(jwt, page=1, page_size=50):
+    q = _up.urlencode({"page": page, "pageSize": page_size})
+    status, resp = _ak_request(jwt, "GET", f"/tasks?{q}", timeout=15)
+    try:
+        data = _ak_data(status, resp)
+        if isinstance(data, dict):
+            return data.get("list") or data.get("tasks") or []
+        return data or []
+    except Exception:
+        return []
+
+
+def _ak_find_task(jwt, task_id, pages=3):
+    """Scan list tasks — GET /tasks/{id} là 404 nên phải lọc qua list."""
+    for page in range(1, pages + 1):
+        try:
+            tasks = _ak_tasks_page(jwt, page=page, page_size=50)
+            for t in tasks:
+                if t.get("taskId") == task_id or t.get("uuid") == task_id:
+                    return t
+            if not tasks:
+                break
+        except Exception as e:
+            log.warning(f"[TG] find_task page {page}: {e}")
+        time.sleep(0.4)
+    return None
+
+
+def _ak_wait(jwt, task_id):
+    """Poll cho đến khi task thành công. Status thành công: 'success'."""
+    deadline = time.time() + _AK_POLL_TIMEOUT
+    log.info(f"[TG] Polling task {task_id}...")
+    while time.time() < deadline:
+        time.sleep(_AK_POLL_INTERVAL)
+        try:
+            task = _ak_find_task(jwt, task_id)
+        except Exception as e:
+            log.warning(f"[TG] poll error: {e}")
+            continue
+        if not task:
+            log.info(f"[TG] Task {task_id} chua thay, tiep tuc...")
+            continue
+        status = (task.get("status") or "").lower()
+        log.info(f"[TG] Task {task_id} -> {status}")
+        if status == "success":
+            url = (task.get("resultUrl") or task.get("watermarkUrl")
+                   or task.get("result_url") or task.get("output_url"))
+            if not url:
+                raise RuntimeError(
+                    f"Task xong nhung khong co resultUrl. Raw: {str(task)[:300]}")
+            task["resultUrl"] = url
+            return task
+        if status in ("failed", "fail", "error", "cancelled"):
+            msg = (task.get("errorMessage") or task.get("error")
+                   or task.get("message") or status)
+            raise RuntimeError(f"Task that bai: {msg}")
+    raise RuntimeError(f"Task timeout sau {_AK_POLL_TIMEOUT}s")
+
+
+def _ak_upload(jwt, file_path):
+    """Multipart upload — tự build body, không dùng requests."""
+    CR  = chr(13)
+    LF  = chr(10)
+    SEP = (CR + LF).encode()
+    boundary = "----AllKeyBoundary" + str(int(time.time() * 1000))
+    fname    = os.path.basename(file_path)
+    with open(file_path, "rb") as f:
+        content = f.read()
+    disp = (f"Content-Disposition: form-data; name=\"file\"; filename=\"{fname}\"")
+    body  = b""
+    body += ("--" + boundary).encode() + SEP
+    body += disp.encode() + SEP
+    body += b"Content-Type: application/octet-stream" + SEP + SEP
+    body += content
+    body += SEP + ("--" + boundary + "--").encode() + SEP
+
+    hdrs = {k: v for k, v in _ak_headers(jwt).items()
+            if k.lower() != "content-type"}
+    hdrs["Content-Type"] = "multipart/form-data; boundary=" + boundary
+
+    req = _ur.Request(
+        "https://api.allkey.ai/api/upload",
+        data=body, headers=hdrs, method="POST",
+    )
+    try:
+        with _ur.urlopen(req, timeout=180) as resp:
+            d = json.loads(resp.read().decode("utf-8", "replace"))
+    except _ue.HTTPError as e:
+        raise RuntimeError(f"Upload HTTP {e.code}: {e.read().decode()[:300]}")
+    result = d.get("data") if isinstance(d, dict) else d
+    key    = result.get("key") if isinstance(result, dict) else None
+    if not key:
+        raise RuntimeError(f"Upload khong tra ve key: {d}")
+    return key
+
+
+def _ak_download(url, out_path):
+    req = _ur.Request(url, headers={"User-Agent": ALLKEY_API_HEADERS["User-Agent"]})
+    with _ur.urlopen(req, timeout=300) as resp:
+        data = resp.read()
+    with open(out_path, "wb") as f:
+        f.write(data)
+    return out_path
+
+
+def _ak_text2img(jwt, prompt):
+    """Text-to-image. Trả về path file đã lưu."""
+    TG_IMAGE_DIR.mkdir(exist_ok=True)
+    stub    = _ak_submit(jwt, TG_MODEL_T2I,
+                         {"prompt": prompt, "aspect_ratio": "1:1", "resolution": "1K"})
+    task_id = stub.get("taskId") or stub.get("uuid")
+    if not task_id:
+        raise RuntimeError(f"Khong lay duoc taskId: {stub}")
+    task = _ak_wait(jwt, task_id)
+    out  = str(TG_IMAGE_DIR / f"t2i_{int(time.time() * 1000)}.png")
+    return _ak_download(task["resultUrl"], out)
+
+
+def _ak_img2img(jwt, img_path, prompt):
+    """Image-to-image. Trả về path file đã lưu."""
+    TG_IMAGE_DIR.mkdir(exist_ok=True)
+    key     = _ak_upload(jwt, img_path)
+    stub    = _ak_submit(jwt, TG_MODEL_I2I,
+                         {"prompt": prompt, "images": [key], "aspect_ratio": "1:1"})
+    task_id = stub.get("taskId") or stub.get("uuid")
+    if not task_id:
+        raise RuntimeError(f"Khong lay duoc taskId: {stub}")
+    task = _ak_wait(jwt, task_id)
+    out  = str(TG_IMAGE_DIR / f"i2i_{int(time.time() * 1000)}.png")
+    return _ak_download(task["resultUrl"], out)
+def _ak_img2img(jwt, img_path, prompt):
+    """Image-to-image. Trả về path file đã lưu."""
+    TG_IMAGE_DIR.mkdir(exist_ok=True)
+    key     = _ak_upload(jwt, img_path)
+    stub    = _ak_submit(jwt, TG_MODEL_I2I,
+                         {"prompt": prompt, "images": [key], "aspect_ratio": "1:1"})
+    task_id = stub.get("taskId") or stub.get("uuid")
+    if not task_id:
+        raise RuntimeError(f"Khong lay duoc taskId: {stub}")
+    task = _ak_wait(jwt, task_id)
+    out  = str(TG_IMAGE_DIR / f"i2i_{int(time.time() * 1000)}.png")
+    return _ak_download(task["resultUrl"], out)
+
+
+# ── Telegram handlers ─────────────────────────
+
+def _run_telegram_bot():
+    """Chạy Telegram bot trong asyncio loop riêng (gọi từ thread)."""
+    try:
+        from telegram import Update, constants
+        from telegram.ext import (
+            Application, CommandHandler, MessageHandler,
+            filters, ContextTypes,
+        )
+    except ImportError:
+        log.error("[TG] Thiếu thư viện python-telegram-bot. Chạy: pip install python-telegram-bot==21.6")
+        return
+
+    async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        await update.message.reply_text(
+            "👋 Xin chào!\n\n"
+            "• Gửi <b>text</b> → tạo ảnh từ mô tả.\n"
+            "• Gửi <b>ảnh + caption</b> → vẽ lại ảnh theo caption.\n\n"
+            f"Model: <code>{TG_MODEL_T2I}</code> / <code>{TG_MODEL_I2I}</code>\n"
+            f"Yêu cầu tối thiểu: <b>{TG_MIN_CREDIT} credit</b>",
+            parse_mode=constants.ParseMode.HTML,
+        )
+
+    async def cmd_credits(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        accounts = load_accounts()
+        if not accounts:
+            await update.message.reply_text("⚠️ Chưa có account nào trong accounts.json")
+            return
+        lines = [f"💳 <b>Credit các tài khoản</b> (min ≥ {TG_MIN_CREDIT}):\n"]
+        for acc in accounts:
+            jwt = acc.get("jwt", "")
+            if not jwt or len(jwt) < 20:
+                continue
+            cr = api_get_credits(jwt)
+            if cr is not None:
+                acc["last_credit"] = cr
+            cr_disp = cr if cr is not None else acc.get("last_credit", "?")
+            ok = isinstance(cr_disp, (int, float)) and cr_disp >= TG_MIN_CREDIT
+            icon = "✅" if ok else "❌"
+            email = acc.get("email", jwt[-12:])
+            lines.append(f"{icon} {email}: <b>{cr_disp}</b> credit")
+        save_accounts(accounts)
+        await update.message.reply_text(
+            "\n".join(lines), parse_mode=constants.ParseMode.HTML)
+
+    async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        prompt = (update.message.text or "").strip()
+        if not prompt:
+            return
+
+        msg = await update.message.reply_text("⏳ Đang xử lý...")
+        log.info(f"[TG] t2i: {prompt[:60]}")
+
+        loop = asyncio.get_running_loop()
+        acc  = await loop.run_in_executor(None, tg_pick_account)
+        if acc is None:
+            await msg.edit_text(
+                f"⚠️ Không có account đủ credit (≥ {TG_MIN_CREDIT}). Dùng /credits kiểm tra.")
+            return
+
+        jwt   = acc["jwt"]
+        email = acc.get("email", "?")
+        await msg.edit_text(
+            f"🎨 Đang tạo ảnh với "
+            f"<code>{TG_MODEL_T2I}</code>...",
+            parse_mode=constants.ParseMode.HTML,
+        )
+        try:
+            out_path = await loop.run_in_executor(
+                None, lambda: _ak_text2img(jwt, prompt)
+            )
+            threading.Thread(
+                target=lambda: (
+                    _update_credit(email, cr)
+                    if (cr := api_get_credits(jwt)) is not None else None
+                ), daemon=True).start()
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+            with open(out_path, "rb") as f:
+                await update.message.reply_photo(
+                    photo=f,
+                    caption=(
+                        f"✅ <b>Model:</b> <code>{TG_MODEL_T2I}</code>\n"
+                        f"<b>Prompt:</b> {prompt[:300]}"
+                    ),
+                    parse_mode=constants.ParseMode.HTML,
+                )
+            log.info(f"[TG] t2i done: {out_path}")
+        except Exception as e:
+            log.exception("[TG] t2i error")
+            try:
+                await msg.edit_text(f"❌ Lỗi: {e}")
+            except Exception:
+                pass
+
+    async def handle_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        prompt = (update.message.caption or "").strip()
+        if not prompt:
+            await update.message.reply_text(
+                "⚠️ Gửi ảnh kèm caption làm prompt.")
+            return
+
+        msg = await update.message.reply_text("⏳ Đang xử lý...")
+        log.info(f"[TG] i2i: {prompt[:60]}")
+
+        loop     = asyncio.get_running_loop()
+        acc      = await loop.run_in_executor(None, tg_pick_account)
+        if acc is None:
+            await msg.edit_text(
+                f"⚠️ Không có account đủ credit (≥ {TG_MIN_CREDIT}). Dùng /credits kiểm tra.")
+            return
+
+        jwt      = acc["jwt"]
+        email    = acc.get("email", "?")
+        tmp_path = None
+        await msg.edit_text(
+            f"🖼️ Đang tạo ảnh với "
+            f"<code>{TG_MODEL_I2I}</code>...",
+            parse_mode=constants.ParseMode.HTML,
+        )
+        try:
+            photo   = update.message.photo[-1]
+            tg_file = await ctx.bot.get_file(photo.file_id)
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+                tmp_path = tmp.name
+            await tg_file.download_to_drive(tmp_path)
+            log.info(f"[TG] input: {tmp_path}")
+
+            out_path = await loop.run_in_executor(
+                None, lambda: _ak_img2img(jwt, tmp_path, prompt)
+            )
+            threading.Thread(
+                target=lambda: (
+                    _update_credit(email, cr)
+                    if (cr := api_get_credits(jwt)) is not None else None
+                ), daemon=True).start()
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+            with open(out_path, "rb") as f:
+                await update.message.reply_photo(
+                    photo=f,
+                    caption=(
+                        f"✅ <b>Model:</b> <code>{TG_MODEL_I2I}</code>\n"
+                        f"<b>Prompt:</b> {prompt[:300]}"
+                    ),
+                    parse_mode=constants.ParseMode.HTML,
+                )
+            log.info(f"[TG] i2i done: {out_path}")
+        except Exception as e:
+            log.exception("[TG] i2i error")
+            try:
+                await msg.edit_text(f"❌ Lỗi: {e}")
+            except Exception:
+                pass
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
+
+    async def run_app():
+        _build_cache_from_local()
+        threading.Thread(target=_tg_refresh_accounts_bg, daemon=True).start()
+
+        app = Application.builder().token(TELEGRAM_TOKEN).build()
+        app.add_handler(CommandHandler("start",   cmd_start))
+        app.add_handler(CommandHandler("credits", cmd_credits))
+        app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+        log.info("[TG] Bot dang chay...")
+        await app.initialize()
+        await app.start()
+        await app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+        try:
+            while True:
+                await asyncio.sleep(3600)
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            pass
+        finally:
+            await app.updater.stop()
+            await app.stop()
+            await app.shutdown()
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(run_app())
+    except Exception as e:
+        log.error(f"[TG] Bot dừng: {e}")
+    finally:
+        loop.close()
+
+
+def start_telegram_bot_thread() -> threading.Thread:
+    """Khởi động Telegram bot trong background thread. Trả về thread."""
+    t = threading.Thread(target=_run_telegram_bot, daemon=True, name="TelegramBot")
+    t.start()
+    log.info("[TG] Thread Telegram bot đã khởi động")
+    return t
+
+
+# ══════════════════════════════════════════════
+# Entry points
+# ══════════════════════════════════════════════
+
+BANNER = """
++----------------------------------------------+
+|       AllKey.ai Bot  -  Python 3.12          |
++----------------------------------------------+
+|  1. Create Account                           |
+|  2. Daily Check-in  (API, no browser)        |
+|  3. Telegram Bot (tạo ảnh)                   |
 |  0. Panel  (Abyss Dashboard)                 |
 +----------------------------------------------+
 """
@@ -1346,7 +1935,7 @@ def main() -> None:
     print(BANNER)
     threading.Thread(target=auto_sync_accounts, daemon=True).start()
 
-    choice = input("Select (0/1/2): ").strip()
+    choice = input("Select (0/1/2/3): ").strip()
 
     if choice == "1":
         n = int(input("How many accounts to create? [1]: ").strip() or "1")
@@ -1383,8 +1972,18 @@ def main() -> None:
             except (ValueError, IndexError):
                 log.error("[ERROR] Invalid selection")
 
+    elif choice == "3":
+        log.info("[TG] Khởi động Telegram bot — Ctrl+C để dừng")
+        tg_thread = start_telegram_bot_thread()
+        try:
+            tg_thread.join()
+        except KeyboardInterrupt:
+            log.info("[TG] Dừng bot.")
+
     elif choice == "0":
-        AbyssPanel().run()
+        # Chạy Panel + Telegram bot song song
+        tg_thread = start_telegram_bot_thread()
+        AbyssPanel().run()   # blocking — mainloop tkinter
 
     else:
         log.error("[ERROR] Invalid choice")
